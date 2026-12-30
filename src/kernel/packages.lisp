@@ -9,6 +9,7 @@
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
   (:import-from #:miser-internal/kernel/objects #:weak-vector-from-list)
   (:import-from #:miser-internal/kernel/locks #:make-lock #:call-with-system-lock)
+  (:import-from #:miser-internal/kernel/heaps #:with-global-heap)
   (:import-from #:miser-internal/kernel/defstruct #:find-layout)
   (:import-from #:miser-internal/kernel/strings
                 #:make-builder #:builder-add-string #:builder-add-integer #:builder-string
@@ -95,7 +96,7 @@ outside *PACKAGE-LOCK* before retrying.")
 (defun %call-with-package-lock (function)
   (let ((lock (%object-ref '*package-lock* ':symbol ':value)))
     (cond ((%unboundp lock) (funcall function))
-          (t (call-with-system-lock lock function)))))
+          (t (with-global-heap (call-with-system-lock lock function))))))
 
 (defmacro with-package-lock (&body body)
   (let ((fn (gensym "PACKAGE-LOCK")))

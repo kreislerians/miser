@@ -291,6 +291,7 @@ void fiber_thread_detach(struct thread *th, struct context *orphan)
     th->raw_hold = 0;
     th->hold_lifted = 0;
     th->interrupt_hold = 0;
+    heap_switch(th, 0, 0);
     if (f) {
         /* Clear ACTIVE on any suspended callers above f on this exiting thread. */
         unwind_callers(f->caller, 0);
@@ -305,6 +306,7 @@ void fiber_thread_detach(struct thread *th, struct context *orphan)
     }
     if (main && main != f) {
         if (fiber_meta_state(atomic_load(&main->meta)) == MISER_STACK_STATE_SUSPENDED) {
+            heap_context_ended(&main->context);
             dx_stack_detach_locked(&main->context.dx);
             *orphan = main->context;
         } else {
@@ -344,7 +346,9 @@ static int alloc_fiber(struct thread *th, value fn, int main, size_t stack_bytes
     value v;
 
     handle_push(th, fn);
+    heap_enter(th);
     v = alloc_object(th, MISER_WIDETAG_STACK, 0);
+    heap_leave(th);
     fn = th->handles[th->nhandles - 1];
     handle_pop(th, 1);
     if (!v) {
@@ -358,6 +362,7 @@ static int alloc_fiber(struct thread *th, value fn, int main, size_t stack_bytes
                 fiber_meta_pack(th->id, main ? MISER_STACK_STATE_RUNNING : MISER_STACK_STATE_NEW, 0));
     f->main = main;
     f->stack_bytes = stack_bytes;
+    heap_share(th, fn);
     f->fn = fn;
     f->object = v;
     fiber_link(f);
@@ -603,6 +608,11 @@ static int switch_stack(struct thread *th, value target, value v, value mode_arg
         int from_raw_hold = th->raw_hold;
         int from_eff_hold = effective_hold(th->raw_hold, th->hold_lifted);
 
+        heap_share(th, v);
+        if (from->main) {
+            heap_share_bindings(th);
+        }
+        heap_switch(th, finish ? 0 : &from->context, &to->context);
         if (finish) {
             unbind_to(th, th->binds.base);
             stack_free(&th->regs);
@@ -730,6 +740,7 @@ static int release_stack(struct thread *th, value stack, value *result)
         if (atomic_compare_exchange_weak(&f->meta, &meta,
                                          fiber_meta_pack(0, MISER_STACK_STATE_DEAD, 0))) {
             fiber_detach_caller(th, f, owner == th->id);
+            heap_context_ended(&f->context);
             context_free(&f->context);
             fiber_update_charge(f, 0);
             f->fn = vm.nil;

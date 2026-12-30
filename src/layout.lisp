@@ -11,6 +11,7 @@
    #:*traps*
    #:*primitives*
    #:*switch-failures*
+   #:*heap-failures*
    #:*roots*
    #:*image-header*
    #:constant-value
@@ -297,7 +298,8 @@ includes, and itself.")
     foreign-pointer
     exit-point
     function-cell
-    stack)
+    stack
+    heap)
   "Widetags of headered objects. A widetag's number is its position plus 1,
 so that a zero word is never a header.")
 
@@ -354,7 +356,8 @@ header. Their numbers follow the widetags, starting at 200.")
     (foreign-pointer (:slots (address :raw)))
     (exit-point (:slots (entry :tagged) (state :tagged)))
     (function-cell (:slots (name :tagged) (function :tagged)))
-    (stack (:slots (context :raw))))
+    (stack (:slots (context :raw)))
+    (heap (:slots (context :raw) (data :tagged))))
   "Object layouts, as (widetag option...). Options:
 
   (:info doc)              What the header's 48-bit info field holds.
@@ -1303,7 +1306,73 @@ WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decremen
 and recompute the effective hold, returning T.")
     (scan-bytes (object start end stop-1 stop-2)
      "Return the index of the first byte from START to END of the string or u8-vector OBJECT
-that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none."))
+that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none.")
+    (make-heap (mailbox threshold limit)
+     "Return a new HEAP object, which is global, for an empty local heap. An object in its DATA
+slot stays live, also if it is a local object of the heap. If MAILBOX is true, the heap is to
+hold the messages of another heap, for SEND-MESSAGE and RECEIVE-MESSAGE, and no stack enters it.
+THRESHOLD and LIMIT are as for SET-HEAP-LIMITS, or THRESHOLD is NIL for the default.")
+    (current-heap ()
+     "Return the local heap that the current stack allocates in, or NIL for the global heap.")
+    (switch-heap (heap)
+     "Make the current stack allocate in the local heap HEAP, or in the global heap if HEAP is NIL,
+and return the HEAP it allocated in before, or NIL. The stack holds HEAP from now on, so that no
+other stack can use it, and goes on holding the heap it allocated in before. LEAVE-HEAP with the
+value returned undoes this. Return a negative fixnum from *HEAP-FAILURES*, having changed nothing,
+if HEAP has ended, or another stack holds it or is its home.")
+    (release-heap (heap)
+     "End the local heap HEAP and return T, or NIL if it has ended already. Its memory is free at
+once, except that its shared objects, and the local ones to which its home still refers, are
+global from now on. If the current stack allocates in HEAP and has switched to it once, it
+allocates in the global heap afterwards. Return a negative fixnum from *HEAP-FAILURES* if another
+stack holds HEAP, or if the current stack will return to it.")
+    (collect-heap (heap)
+     "Collect the local objects of the local heap HEAP alone, without stopping other threads, and
+return T; or return NIL if another stack is its home. If the current stack then refers to none of
+them and does not hold HEAP, it is no longer its home, and any other stack may take HEAP over.
+Return a negative fixnum from *HEAP-FAILURES* if HEAP cannot be used.")
+    (object-heap (object)
+     "Return the local heap that OBJECT is a local object of, if the current stack is its home.
+Return NIL otherwise: OBJECT is then an immediate, or global, or shared.")
+    (local-heap-statistics (heap)
+     "Return a new simple vector describing the local heap HEAP, or NIL if it has ended: the
+bytes allocated in it since it was made, those that its last collection found live, those
+allocated since then, those claimed from the system, its collections, the microseconds they took,
+the times that objects of it were shared, the bytes of those objects, its threshold, and its
+limit.")
+    (set-heap-limits (heap threshold limit)
+     "Make the local heap HEAP collect its local objects whenever it has allocated THRESHOLD bytes
+and as much as its last collection found live, or never if THRESHOLD is 0; and refuse to claim more
+than LIMIT bytes, unless LIMIT is 0. Return T, or NIL if it has ended.")
+    (share-object (object)
+     "If OBJECT is a local object of a heap whose home is the current stack, share it and every
+local object that it refers to, so that anything may refer to them and only a global collection
+frees them. Return OBJECT.")
+    (send-message (heap mailbox object refuse)
+     "Add a copy of OBJECT to the messages of the local heap HEAP, which the heap MAILBOX holds,
+and return T. The copy has a copy of every object that OBJECT refers to, directly or indirectly,
+and that is a local object of a heap whose home is the current stack, or has dynamic extent. What
+is global or shared is not copied; and a function, a weak object, or another object of a type
+that has no copy is shared, as SHARE-OBJECT does. REFUSE is NIL or a simple vector of structure
+layouts: given a vector, send nothing and return NIL if a standard instance, or a structure that
+includes one of those, would be copied. The messages that wait can take as much memory as the
+limit of HEAP allows the heap itself: send nothing and return the size in bytes of the allocation
+that failed if they would take more, or if there is no memory. Return a negative fixnum from
+*HEAP-FAILURES* if HEAP or MAILBOX has ended.")
+    (leave-heap (heap)
+     "Undo a SWITCH-HEAP that returned HEAP: make the current stack allocate in HEAP again, or in
+the global heap if HEAP is NIL, and stop holding the heap it allocated in, unless an earlier
+SWITCH-HEAP has yet to be undone. Return NIL, or a negative fixnum from *HEAP-FAILURES* if HEAP
+cannot be used, and then the stack allocates in the global heap.")
+    (receive-message (mailbox)
+     "Take the oldest message from the heap MAILBOX and return a copy of it in the heap that the
+current stack allocates in, or return the unbound marker if MAILBOX has no message or has ended.")
+    (message-count (mailbox)
+     "Return how many messages the heap MAILBOX holds.")
+    (heaps-taken ()
+     "Return how many times the local objects of a heap have become global while a stack other
+than the one ending the heap could refer to them. A copy that was being made of such objects
+then refers to those it had not reached."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")
@@ -1315,6 +1384,12 @@ that FOREIGN-CALL calls can call back into it.")
     (:other-thread "The stack belongs to another thread.")
     (:busy "The stack is already running."))
   "Why SWITCH-STACK makes no switch, as (name doc). It then returns -1
+minus the position of the reason.")
+
+(defparameter *heap-failures*
+  '((:dead "The heap has ended.")
+    (:in-use "Another stack holds the heap or is its home, or the current stack will return to it."))
+  "Why a primitive cannot use a local heap, as (name doc). It then returns -1
 minus the position of the reason.")
 
 ;;;; Images

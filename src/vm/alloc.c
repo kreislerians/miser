@@ -8,6 +8,11 @@
  * holes in partially used blocks before taking empty blocks, leaving
  * skipped smaller-hole blocks for small allocations. Objects of
  * LARGE-OBJECT-BYTES and up get their own reservation.
+ *
+ * A thread allocates in the global heap or, while one is installed, in a
+ * local heap (heap.c). Each has blocks and large objects of its own. The
+ * thread that holds a local heap refills its regions without the world
+ * lock, which only taking blocks from the system's chunks needs.
  */
 
 #include <stdlib.h>
@@ -30,10 +35,20 @@ void large_release(struct large *l)
     os_release((char *)l - l->cards, l->bytes);
 }
 
+static void free_large(struct large *l)
+{
+    while (l) {
+        struct large *next = l->next;
+
+        large_release(l);
+        l = next;
+    }
+}
+
 void heap_free(void)
 {
     struct chunk *c = vm.heap.chunks;
-    struct large *l = vm.heap.large;
+    struct local_heap *h;
 
     while (c) {
         struct chunk *next = c->next;
@@ -42,12 +57,11 @@ void heap_free(void)
         free(c);
         c = next;
     }
-    while (l) {
-        struct large *next = l->next;
-
-        large_release(l);
-        l = next;
+    free_large(vm.heap.global.large);
+    for (h = vm.heaps; h; h = h->next) {
+        free_large(h->space.large);
     }
+    heaps_free();
     gc_free();
     heap_init();
 }
@@ -59,6 +73,7 @@ size_t heap_committed(void)
 {
     struct chunk *c;
     struct large *l;
+    struct local_heap *h;
     size_t page = os_page_size();
     size_t bytes = vm.heap.warm_blocks * BLOCK_BYTES;
 
@@ -77,8 +92,11 @@ size_t heap_committed(void)
             }
         }
     }
-    for (l = vm.heap.large; l; l = l->next) {
+    for (l = vm.heap.global.large; l; l = l->next) {
         bytes += l->bytes;
+    }
+    for (h = vm.heaps; h; h = h->next) {
+        bytes += atomic_load_explicit(&h->large_bytes, memory_order_relaxed);
     }
     return bytes;
 }
@@ -186,6 +204,45 @@ static struct block *new_block(int kind)
     c->free &= ~((uint64_t)1 << i);
     memset(b, 0, sizeof *b);
     b->kind = (unsigned char)kind;
+    b->chunk = c;
+    return b;
+}
+
+
+/* Whether the local heap h may claim that many bytes more. Another thread
+ * can change the limit meanwhile. */
+static int within_limit(const struct local_heap *h, size_t bytes)
+{
+    size_t limit = h->unlimited ? 0 : atomic_load_explicit(&h->limit, memory_order_relaxed);
+
+    return !limit || (bytes <= limit && h->claimed <= limit - bytes);
+}
+
+/* A block for the local heap h, which th holds, or 0 if there is none or
+ * it would pass the heap's limit. One that th has kept takes no lock. */
+static struct block *new_local_block(struct thread *th, struct local_heap *h, int kind)
+{
+    struct block *b = th->stash;
+
+    if (!within_limit(h, BLOCK_BYTES)) {
+        return 0;
+    }
+    if (b) {
+        th->stash = b->next;
+        th->stashed--;
+        b->next = 0;
+        b->kind = (unsigned char)kind;
+    } else {
+        world_lock();
+        b = new_block(kind);
+        world_unlock();
+    }
+    if (b) {
+        atomic_store_explicit(&b->heap, h, memory_order_relaxed);
+        b->next_owned = h->blocks;
+        h->blocks = b;
+        h->claimed += BLOCK_BYTES;
+    }
     return b;
 }
 
@@ -210,7 +267,7 @@ static int commit_lines(struct block *b, unsigned from, unsigned to)
 /* Collect if it is time; the caller holds the world lock. */
 static void collect_if_due(struct thread *th)
 {
-    if (vm.heap.stress || vm.heap.allocated >= vm.heap.threshold) {
+    if (vm.heap.stress || vm.heap.global.allocated + vm.heap.shared >= vm.heap.threshold) {
         stop_world(th);
         gc_collect_due(th);
         start_world();
@@ -220,8 +277,10 @@ static void collect_if_due(struct thread *th)
 /* Point r at the next hole of at least min_bytes in its block, in
  * another partial block of kind, or in a new block. Untouched partial
  * blocks whose holes are all smaller than a medium request stay on
- * small_partial for small allocations. Return 0, or -1 on OOM. */
-static int next_hole(struct region *r, int kind, size_t min_bytes)
+ * small_partial for small allocations. Return 0, or -1 on OOM. The space
+ * is that of the local heap h, or the global one if h is 0. */
+static int next_hole(struct thread *th, struct region *r, struct space *space,
+                     struct local_heap *h, int kind, size_t min_bytes)
 {
     for (;;) {
         struct block *b = r->block;
@@ -246,29 +305,29 @@ static int next_hole(struct region *r, int kind, size_t min_bytes)
                      * from, so the link is free for this one. */
                     if (!b->recent) {
                         b->recent = 1;
-                        b->next = vm.heap.recent;
-                        vm.heap.recent = b;
+                        b->next = space->recent;
+                        space->recent = b;
                     }
                     r->ptr = (uintptr_t)b + from * LINE_BYTES;
                     r->limit = (uintptr_t)b + to * LINE_BYTES;
                     r->line = to;
-                    vm.heap.allocated += (size_t)(to - from) * LINE_BYTES;
+                    space->allocated += (size_t)(to - from) * LINE_BYTES;
                     return 0;
                 }
                 from = to;
             }
             if (r->line == FIRST_LINE && min_bytes > LINE_BYTES) {
-                b->next = vm.heap.small_partial;
-                vm.heap.small_partial = b;
+                b->next = space->small_partial;
+                space->small_partial = b;
             }
         }
-        if (kind == BLOCK_OBJECTS && min_bytes <= LINE_BYTES && vm.heap.small_partial) {
-            b = vm.heap.small_partial;
-            vm.heap.small_partial = b->next;
-        } else if (vm.heap.partial[kind]) {
-            b = vm.heap.partial[kind];
-            vm.heap.partial[kind] = b->next;
-        } else if (!(b = new_block(kind))) {
+        if (kind == BLOCK_OBJECTS && min_bytes <= LINE_BYTES && space->small_partial) {
+            b = space->small_partial;
+            space->small_partial = b->next;
+        } else if (space->partial[kind]) {
+            b = space->partial[kind];
+            space->partial[kind] = b->next;
+        } else if (!(b = h ? new_local_block(th, h, kind) : new_block(kind))) {
             r->block = 0;
             return -1;
         }
@@ -289,7 +348,7 @@ static int large_fits(size_t bytes)
     return bytes <= (size_t)PTRDIFF_MAX - sizeof(struct large) - large_cards(bytes) - os_page_size();
 }
 
-static value *alloc_large(size_t bytes)
+static value *alloc_large(struct space *space, struct local_heap *h, size_t bytes)
 {
     size_t page = os_page_size();
     size_t cards = large_cards(bytes);
@@ -301,6 +360,9 @@ static value *alloc_large(size_t bytes)
         return 0;
     }
     total = (cards + sizeof(struct large) + bytes + page - 1) / page * page;
+    if (h && !within_limit(h, total)) {
+        return 0;
+    }
     base = os_reserve(total, page);
     if (!base) {
         return 0;
@@ -309,81 +371,149 @@ static value *alloc_large(size_t bytes)
         os_release(base, total);
         return 0;
     }
-    /* New pages are zero: the cards are clean. */
+    /* New pages are zero: the cards are clean, and it is not marked. */
     l = (struct large *)(base + cards);
-    l->next = vm.heap.large;
+    l->next = space->large;
     l->bytes = total;
     l->cards = cards;
-    vm.heap.large = l;
-    vm.heap.allocated += total;
+    atomic_init(&l->heap, h);
+    space->large = l;
+    space->allocated += total;
+    if (h) {
+        h->claimed += total;
+        atomic_fetch_add_explicit(&h->large_bytes, total, memory_order_relaxed);
+    }
     return (value *)(l + 1);
 }
 
-/* The slow paths take the world lock, since the heap's blocks are
- * shared, and so stop if another thread is stopping the world. If the
- * OS refuses memory before the GC threshold, collect with trimming and
- * retry once before reporting exhaustion. */
+/* Bump a region of th in the space for bytes, or make a large object. */
+static value *take_from(struct thread *th, struct space *space, struct local_heap *h,
+                        size_t bytes, int cons)
+{
+    struct region *r;
+
+    if (!cons && bytes >= MISER_LARGE_OBJECT_BYTES) {
+        return alloc_large(space, h, bytes);
+    }
+    r = cons ? &th->conses
+        : bytes > LINE_BYTES && th->small.limit - th->small.ptr < bytes ? &th->medium : &th->small;
+    if (r->limit - r->ptr >= bytes ||
+        next_hole(th, r, space, h, cons ? BLOCK_CONSES : BLOCK_OBJECTS, bytes) == 0) {
+        uintptr_t p = r->ptr;
+
+        r->ptr = p + bytes;
+        if (vm.heap.stress) {
+            r->limit = r->ptr;
+        }
+        return (value *)p;
+    }
+    return 0;
+}
+
+/* Allocate in the global heap. Its slow path takes the world lock, since
+ * its blocks are shared, and so stops if another thread is stopping the
+ * world. If the OS refuses memory before the GC threshold, collect with
+ * trimming and retry once before reporting exhaustion. */
 static value *take(struct thread *th, size_t bytes, int cons)
 {
-    int retried = 0;
+    value *p;
 
+    world_lock();
+    world_yield(th);
     collect_if_due(th);
-    for (;;) {
-        if (!cons && bytes >= MISER_LARGE_OBJECT_BYTES) {
-            value *p = alloc_large(bytes);
-
-            if (p || !large_fits(bytes)) {
-                return p;
-            }
-        } else {
-            struct region *r = cons ? &th->conses
-                               : bytes > LINE_BYTES && th->small.limit - th->small.ptr < bytes
-                                   ? &th->medium : &th->small;
-            int kind = cons ? BLOCK_CONSES : BLOCK_OBJECTS;
-
-            if (r->limit - r->ptr >= bytes || next_hole(r, kind, bytes) == 0) {
-                uintptr_t p = r->ptr;
-
-                r->ptr = p + bytes;
-                if (vm.heap.stress) {
-                    r->limit = r->ptr;
-                }
-                return (value *)p;
-            }
-        }
-        if (retried) {
-            return 0;
-        }
-        retried = 1;
+    p = take_from(th, &vm.heap.global, 0, bytes, cons);
+    if (!p && large_fits(bytes)) {
         stop_world(th);
         gc_collect_trim(th);
         start_world();
+        p = take_from(th, &vm.heap.global, 0, bytes, cons);
     }
+    world_unlock();
+    return p;
+}
+
+/* Whether h has allocated its threshold since its last collection, and as
+ * much as that left live, so that the work of collecting a heap that grows
+ * is proportional to what it allocates. */
+static int is_due(const struct local_heap *h)
+{
+    size_t threshold = atomic_load_explicit(&h->threshold, memory_order_relaxed);
+
+    return threshold && h->space.allocated >= threshold && h->space.allocated >= h->live;
+}
+
+/* Whether a collection of everything may free lines of h's blocks. */
+static int has_shared(const struct local_heap *h)
+{
+    const struct block *b;
+
+    for (b = h->blocks; b && !b->shared; b = b->next_owned) {
+    }
+    return b != 0;
+}
+
+void heap_count(struct thread *th)
+{
+    world_lock();
+    world_yield(th);
+    vm.heap.shared += th->uncounted;
+    th->uncounted = 0;
+    collect_if_due(th);
+    world_unlock();
+}
+
+/* Allocate in the installed local heap. Its threshold and its limit call
+ * for a collection of its local objects. The objects that the thread has
+ * shared count towards a global collection, which is the only one to free
+ * them, a block's worth at a time. */
+static value *take_local(struct thread *th, size_t bytes, int cons)
+{
+    struct local_heap *h = th->heap;
+    size_t before, least = bytes < BLOCK_BYTES ? BLOCK_BYTES : bytes;
+    value *p;
+
+    if (th->uncounted >= BLOCK_BYTES) {
+        heap_count(th);
+    }
+    if (vm.heap.stress || is_due(h)) {
+        gc_collect_heap(th, h);
+    }
+    before = h->space.allocated;
+    p = take_from(th, &h->space, h, bytes, cons);
+    if (!p && large_fits(bytes)) {
+        gc_collect_heap(th, h);
+        before = h->space.allocated;
+        p = take_from(th, &h->space, h, bytes, cons);
+        /* Other memory cannot help a heap that is at its limit, unless
+         * shared objects that have died take up its blocks. */
+        if (!p && (within_limit(h, least) || has_shared(h))) {
+            gc_collect_all(th, 0);
+            before = h->space.allocated;
+            p = take_from(th, &h->space, h, bytes, cons);
+        }
+    }
+    if (!p && th->unwinding) {
+        h->unlimited = 1;
+        p = take_from(th, &h->space, h, bytes, cons);
+        h->unlimited = 0;
+    }
+    atomic_fetch_add_explicit(&vm.local_allocated, h->space.allocated - before,
+                              memory_order_relaxed);
+    atomic_store_explicit(&h->in_use, h->space.allocated, memory_order_relaxed);
+    return p;
 }
 
 value *alloc_slow(struct thread *th, size_t bytes)
 {
-    value *p;
-
-    world_lock();
-    world_yield(th);
-    p = take(th, bytes, 0);
-    world_unlock();
-    return p;
+    return th->heap ? take_local(th, bytes, 0) : take(th, bytes, 0);
 }
 
 value *alloc_cons_slow(struct thread *th)
 {
-    value *p;
-
-    world_lock();
-    world_yield(th);
-    p = take(th, 2 * WORD_BYTES, 1);
-    world_unlock();
-    return p;
+    return th->heap ? take_local(th, 2 * WORD_BYTES, 1) : take(th, 2 * WORD_BYTES, 1);
 }
 
-value make_cons(struct thread *th, value a, value d)
+static value new_cons(struct thread *th, value a, value d)
 {
     value *c = try_alloc_cons(th);
 
@@ -397,6 +527,20 @@ value make_cons(struct thread *th, value a, value d)
         }
     }
     return init_cons(c, a, d);
+}
+
+value make_cons(struct thread *th, value a, value d)
+{
+    /* What has room is made without a collection. */
+    value *cell = th->guard & GUARD_OBJECTS ? 0 : try_alloc_cons(th);
+
+    if (cell) {
+        return init_cons(cell, a, d);
+    }
+    if (th->guard & GUARD_OBJECTS) {
+        heap_share_parts(th, &a, 1, d);
+    }
+    return new_cons(th, a, d);
 }
 
 value *dx_alloc_raw(struct thread *th, size_t words, value header)

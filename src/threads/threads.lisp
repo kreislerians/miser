@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/threads/threads
   (:use #:cl #:miser-internal/kernel/primitives)
+  (:import-from #:miser-internal/kernel/heaps #:with-global-heap)
   (:import-from #:miser-internal/kernel/traps #:trap-handler #:set-trap-handler)
   (:import-from #:miser-internal/kernel/system #:*other-threads-hook* #:*system-init-functions*)
   (:import-from #:miser-internal/kernel/setf #:vm-root)
@@ -218,12 +219,15 @@ joined."
   "Start a thread that runs (APPLY FUNCTION ARGUMENTS) and return the thread.
 NAME must be a string or NIL. NIL, the default, leaves the thread unnamed.
 The new thread does not inherit the caller's special bindings. It sees the
-global values of variables it does not bind."
+global values of variables it does not bind. It starts in the global heap.
+What is local to a heap in FUNCTION and ARGUMENTS is shared."
   (check-type name (or null string))
   (%reap)
-  (let ((thread (%make-thread name)))
+  ;; A thread is known to all the others, so it belongs to the global heap.
+  (let ((thread (with-global-heap (%make-thread name))))
     (%push-atomically thread *all-threads*)
-    (let ((id (%primitive 'make-thread (lambda () (%run thread function arguments)))))
+    (let ((id (%primitive 'make-thread
+                          (with-global-heap (lambda () (%run thread function arguments))))))
       (when (< id 0)
         ;; The thread never ran: it was aborted, and has nothing to join.
         (setf (thread-joined thread) t)
@@ -894,15 +898,16 @@ delivers an expired WITH-TIMEOUT to FIBER.")
 (defun %prune-dead-fiber-timeouts (&optional target)
   "Under *TIMER-LOCK*, deactivate and remove timeouts whose fiber is TARGET
 or was reclaimed by GC."
-  (let ((kept '()))
-    (dolist (timeout *timeouts*)
-      (let ((weak (svref timeout 4)))
-        (cond ((and weak
-                    (let ((f (miser-ext:weak-pointer-value weak)))
-                      (or (null f) (eq f target))))
-               (setf (svref timeout 3) nil))
-              (t (push timeout kept)))))
-    (setq *timeouts* (nreverse kept))))
+  (with-global-heap
+    (let ((kept '()))
+      (dolist (timeout *timeouts*)
+        (let ((weak (svref timeout 4)))
+          (cond ((and weak
+                      (let ((f (miser-ext:weak-pointer-value weak)))
+                        (or (null f) (eq f target))))
+                 (setf (svref timeout 3) nil))
+                (t (push timeout kept)))))
+      (setq *timeouts* (nreverse kept)))))
 
 (defun %cancel-fiber-timeouts (fiber)
   "Deactivate and remove any pending WITH-TIMEOUT entries armed by FIBER."
@@ -967,7 +972,7 @@ when told to, or when no timeout has been set for +TIMER-IDLE+ seconds."
     (unwind-protect (funcall function)
       (with-mutex (*timer-lock*)
         (setf (svref timeout 3) nil)
-        (setq *timeouts* (remove timeout *timeouts*))))))
+        (with-global-heap (setq *timeouts* (remove timeout *timeouts*)))))))
 
 (defmacro with-timeout (seconds &body body)
   "Evaluate BODY and return its values, but signal TIMEOUT in it if it takes

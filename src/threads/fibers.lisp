@@ -7,6 +7,7 @@
                 #:%rearm-deferred #:%deliver-deferred #:%cancel-fiber-timeouts
                 #:*defer-interrupt-hook*
                 #:*current-fiber-hook* #:*expire-fiber-timeout-hook*)
+  (:import-from #:miser-internal/threads/heaps #:%send)
   (:import-from #:miser-internal/kernel/system #:*exit-catch* #:%exit)
   (:import-from #:miser-internal/compiler/target #:*switch-failures*)
   (:import-from #:miser-internal/conditions/signals #:*handler-clusters*)
@@ -28,7 +29,11 @@
                 #:no-current-fiber-error #:no-current-fiber-error-operation
                 #:current-fiber-error #:current-fiber-error-operation
                 #:fiber-callback-error #:fiber-storage-error #:fiber-return-error
-                #:fiber-return-error-target #:fiber-return-error-condition)
+                #:fiber-return-error-target #:fiber-return-error-condition
+                #:make-heap #:release-heap #:heap-p #:heap-fiber #:fiber-heap
+                #:with-heap #:without-heap #:current-heap
+                #:send-message
+                #:heap-in-use-error)
   (:documentation
    "Fibers, built on the VM's first-class STACK object and six primitives:
 MAKE-STACK, SWITCH-STACK, RELEASE-STACK, STACK-STATE, MIGRATE-STACK, and
@@ -76,7 +81,7 @@ new RETURN-FIBER and CALLER only after SWITCH-STACK has atomically claimed it.")
   "Private sentinel tagging a finishing switch into a parked sibling so the
 recipient inherits the exiting fiber's CALLER and CALL-DEPTH.")
 
-(defstruct (fiber (:constructor %make-fiber (function name stack thread))
+(defstruct (fiber (:constructor %make-fiber (function name stack thread &optional heap))
                   (:predicate fiberp)
                   (:copier nil)
                   (:print-object %print-fiber))
@@ -90,6 +95,8 @@ recipient inherits the exiting fiber's CALLER and CALL-DEPTH.")
   (name nil :read-only t)
   (stack nil :read-only t)
   (thread nil)
+  ;; The local heap that is current while FUNCTION runs, or NIL.
+  (heap nil)
   (return-fiber nil)
   ;; Acyclic active call-stack link and depth (0 for main, >= 1 while active on
   ;; the thread's call stack, NIL while parked off the active chain).
@@ -201,6 +208,8 @@ cannot be continued."))
                     (%cold-string "Return the thread that FIBER belongs to, or NIL if it was released."))
 (%set-documentation 'fiber-return-fiber 'function
                     (%cold-string "Return the fiber that resumed FIBER last, or NIL if none has."))
+(%set-documentation 'fiber-heap 'function
+                    (%cold-string "Return the local heap that INSTANCE, a fiber, runs in, or NIL."))
 (%set-documentation 'fiber-pin-count 'function
                     (%cold-string "Return how many WITH-FIBER-PINNED forms pin FIBER."))
 (%set-documentation 'fiber-error-fiber 'function
@@ -404,6 +413,14 @@ TARGET inherits FIBER's place on the chain without referencing dead FIBER."
       (%restore-call-chain unwound)
       code)))
 
+(defun %call-function (fiber arguments)
+  "Call the function of FIBER in the fiber's heap."
+  (let ((heap (fiber-heap fiber)))
+    (cond (heap
+           (with-heap (heap)
+             (apply (fiber-function fiber) arguments)))
+          (t (apply (fiber-function fiber) arguments)))))
+
 (defun %entry (fiber payload)
   "The entry function of FIBER's stacks, called with the payload passed to the
 switch that starts it. The VM starts the stack at cleanup depth 1 so interrupts
@@ -432,7 +449,7 @@ exiting after they unwind. This never returns."
                                                   (when *interrupts-enabled*
                                                     (%deliver-deferred))
                                                   (%deliver-pending fiber)
-                                                  (apply (fiber-function fiber) initial-values)))
+                                                  (%call-function fiber initial-values)))
                                              (%primitive 'set-cleanup-depth 1))
                                          (abort ()
                                            :report (lambda (stream)
@@ -504,29 +521,43 @@ thread's current fiber, and return it. The thread must run no fiber."
   (let ((existing (current-fiber)))
     (when existing
       (error 'current-fiber-error :fiber existing :operation 'make-main-fiber)))
-  (let ((main (%make-fiber nil name (%primitive 'make-stack nil nil) *current-thread*)))
+  (let ((main (without-heap
+                (%make-fiber nil name (%primitive 'make-stack nil nil) *current-thread*))))
     (setf (fiber-call-depth main) 0
           (thread-fiber *current-thread*) main)))
 
-(defun make-fiber (function &key name (stack-size *default-fiber-stack-size*))
+(defun make-fiber (function &key name (stack-size *default-fiber-stack-size*) heap)
   "Make a fiber that calls FUNCTION with the values passed to its first resume,
 and return it. When FUNCTION returns, the fiber is dead, and its values go to
 the fiber that resumed it last. If that fiber cannot be continued, because it
 was released or given to another thread, the fiber that ends signals
 FIBER-RETURN-ERROR on its own stacks, where nothing handles it. The current
-thread must run a fiber: see MAKE-MAIN-FIBER and WITH-FIBER-THREAD."
+thread must run a fiber: see MAKE-MAIN-FIBER and WITH-FIBER-THREAD.
+
+HEAP is a local heap in which the fiber allocates, and which RELEASE-FIBER
+releases, or T for a new one. The values that such a fiber passes to another
+are shared, as GLOBALIZE does, and so is FUNCTION if the current heap is a
+local one."
   (unless (current-fiber)
     (error 'no-current-fiber-error :operation 'make-fiber))
   (unless (or (functionp function) (and (symbolp function) (not (null function))))
     (error 'type-error :datum function :expected-type '(or function (and symbol (not null)))))
   (check-type stack-size (or null (and fixnum (integer 1))))
-  (let* ((fiber nil)
-         (stack (%primitive 'make-stack
-                            (lambda (initial-values)
-                              (%entry fiber initial-values))
-                            stack-size)))
-    (setq fiber (%make-fiber function name stack *current-thread*))
-    fiber))
+  (check-type heap (or (member nil t) (satisfies heap-p)))
+  (when (and (heap-p heap) (heap-fiber heap))
+    (error 'heap-in-use-error :heap heap))
+  (without-heap
+    (let* ((heap (cond ((eq heap t) (make-heap :name name))
+                       (t heap)))
+           (fiber nil)
+           (stack (%primitive 'make-stack
+                              (lambda (initial-values)
+                                (%entry fiber initial-values))
+                              stack-size)))
+      (setq fiber (%make-fiber function name stack *current-thread* heap))
+      (when heap
+        (setf (heap-fiber heap) fiber))
+      fiber)))
 
 (defun %fiber-state-error (fiber expected)
   "Signal FIBER-STATE-ERROR for an operation rejected on FIBER, distinguishing
@@ -570,7 +601,9 @@ do not run. Releasing a fiber twice does nothing."
                  (%fiber-state-error fiber '(:new :runnable :dead)))
                (when (fiber-has-timeout fiber)
                  (%cancel-fiber-timeouts fiber)
-                 (%remove-expired-timeout fiber nil)))))))
+                 (%remove-expired-timeout fiber nil))
+               (when (fiber-heap fiber)
+                 (release-heap (fiber-heap fiber))))))))
   t)
 
 (defmacro with-fiber-thread ((&key name) &body body)
@@ -615,6 +648,14 @@ ARGUMENTS as MAKE-FIBER makes it, and release the fiber afterwards."
 (defun %switch (from to values returnp)
   "Suspend FROM, which runs, and continue TO with VALUES. If RETURNP, TO
 returns to FROM. Return the values that the switch back to FROM delivers."
+  (cond ((%primitive 'current-heap)
+         ;; FROM goes on holding the heap while it is suspended. The VM
+         ;; shares the values, which TO may keep.
+         (without-heap (%switch-stacks from to values returnp)))
+        (t (%switch-stacks from to values returnp))))
+
+(defun %switch-stacks (from to values returnp)
+  "Switch as %SWITCH does, with the global heap current."
   (%check-switch from to)
   ;; Hold async interrupts across CALL-DEPTH bookkeeping on both sides of
   ;; SWITCH-STACK so a timeout or preemption cannot abort mid-unwind or leave
@@ -670,7 +711,7 @@ returns to FROM. Return the values that the switch back to FROM delivers."
                   ((eq tag ':abort)
                    (let ((restart (find-restart 'abort)))
                      (cond (restart (invoke-restart restart))
-                           (t (return-from %switch (values))))))
+                           (t (return-from %switch-stacks (values))))))
                   ((and (consp tag) (eq (car tag) ':exit))
                    (throw '%exit (cdr tag)))
                   ((and (consp tag) (eq (car tag) ':condition))
@@ -722,6 +763,15 @@ this. Return FIBER."
     (error 'dead-fiber-error :fiber fiber))
   (%cas-push fiber +fiber-pending+ #'fiber-pending condition)
   fiber)
+
+(defun send-message (target object)
+  "Send a copy of OBJECT to TARGET, a local heap or a fiber that has one, for
+RECEIVE-MESSAGE to return there. Any thread may call this."
+  (%send (cond ((fiberp target)
+                (or (fiber-heap target)
+                    (error 'type-error :datum target :expected-type 'heap)))
+               (t target))
+         object))
 
 (defmacro with-fiber-pinned (() &body body)
   "Evaluate BODY with the current fiber pinned: a switch away from it signals

@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/streams/fd
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/streams/base #:miser-internal/streams/external-formats)
+  (:import-from #:miser-internal/kernel/heaps #:with-global-heap)
   (:import-from #:miser-internal/kernel/strings #:builder-add-bytes #:decode-char)
   (:import-from #:miser-internal/kernel/locks
                 #:make-lock #:lock-owner #:release-lock #:with-deferred-interrupts)
@@ -237,23 +238,26 @@ marks streams whose normal CLOSE performs a staged filesystem operation."
   (multiple-value-bind (kind bytes signed) (element-format element-type)
     (multiple-value-bind (codec newline replacement) (parse-external-format external-format)
       (let ((size (cond ((eq buffering ':full) 4096) (t 1024))))
-        (%make-file-stream fd direction kind bytes signed
-                           (cond ((eq kind ':binary)
-                                  (list (cond (signed 'signed-byte) (t 'unsigned-byte)) (* 8 bytes)))
-                                 ((eq kind ':character) 'character)
-                                 (t element-type))
-                           pathname buffering
-                           (%allocate-vector ':u8-vector size)
-                           cleanup codec newline
-                           (cond ((stringp replacement) (coerce replacement 'simple-string))
-                                 (t replacement))
-                           error-handler
-                           (and duplex (%allocate-vector ':u8-vector size))
-                           (and duplex (cons 0 nil))
-                           close-fd
-                           owner
-                           (and duplex (make-lock))
-                           (and close-action t))))))
+        ;; A finalizer or a socket refers to the stream, so no heap can have
+        ;; it for itself: it and its buffers belong to the global heap.
+        (with-global-heap
+          (%make-file-stream fd direction kind bytes signed
+                             (cond ((eq kind ':binary)
+                                    (list (cond (signed 'signed-byte) (t 'unsigned-byte)) (* 8 bytes)))
+                                   ((eq kind ':character) 'character)
+                                   (t element-type))
+                             pathname buffering
+                             (%allocate-vector ':u8-vector size)
+                             cleanup codec newline
+                             (cond ((stringp replacement) (coerce replacement 'simple-string))
+                                   (t replacement))
+                             error-handler
+                             (and duplex (%allocate-vector ':u8-vector size))
+                             (and duplex (cons 0 nil))
+                             close-fd
+                             owner
+                             (and duplex (make-lock))
+                             (and close-action t)))))))
 
 (defun fd-close-action-p (stream)
   "True if closing STREAM normally performs a staged filesystem operation."

@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/kernel/strings
   (:use #:cl #:miser-internal/kernel/primitives)
+  (:import-from #:miser-internal/kernel/heaps #:with-heap-of)
   (:export
    #:make-builder
    #:builder-add-char
@@ -72,8 +73,9 @@ offset after it."
   (let ((bytes (car builder))
         (fill (cdr builder)))
     (cond ((<= (+ fill count) (%header-info bytes)) bytes)
-          (t (let ((new (%allocate-vector ':u8-vector (max (* 2 (%header-info bytes))
-                                                           (+ fill count)))))
+          (t (let ((new (with-heap-of (builder)
+                          (%allocate-vector ':u8-vector (max (* 2 (%header-info bytes))
+                                                             (+ fill count))))))
                (%primitive 'replace-vector new 0 bytes 0 fill)
                (rplaca builder new)
                new)))))

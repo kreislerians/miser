@@ -424,6 +424,7 @@ static int make_callback(struct thread *th, value function, value signature, val
         free(cb);
         return prim_heap_error(th, sizeof *closure);
     }
+    heap_share(th, function);
     world_lock();
     if (vm.callback_count == vm.callback_capacity) {
         size_t capacity = vm.callback_capacity ? 2 * vm.callback_capacity : 16;

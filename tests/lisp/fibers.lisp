@@ -12,3 +12,9 @@
   (require "miser-ffi")
   (load "tests/lisp/fibers-suite.lisp")
   (funcall (find-symbol "RUN-FIBER-SUITE" "MISER-INTERNAL/TESTS/LISP/FIBERS-SUITE")))
+
+(deftest local-heaps
+  (require "miser-fiber")
+  (require "miser-concurrency")
+  (load "tests/lisp/heaps-suite.lisp")
+  (funcall (find-symbol "RUN-HEAP-SUITE" "MISER-INTERNAL/TESTS/LISP/HEAPS-SUITE")))

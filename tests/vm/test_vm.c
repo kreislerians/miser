@@ -517,6 +517,230 @@ static void collect(void)
     vm.heap.threshold = (size_t)-1;
 }
 
+/* The words of what LOCAL-HEAP-STATISTICS returns that the test needs. */
+enum { HEAP_LIVE = 1, HEAP_CLAIMED = 3, HEAP_SHARES = 6, HEAP_SHARED_BYTES = 7 };
+
+static value heap_fact(value heap, int fact)
+{
+    value facts = primitive(MISER_PRIM_LOCAL_HEAP_STATISTICS, heap, 0, 0, 0);
+
+    return facts && facts != vm.nil ? obj(facts)[1 + fact] : 0;
+}
+
+static value switch_to(value heap)
+{
+    return primitive(MISER_PRIM_SWITCH_HEAP, heap, 0, 0, 0);
+}
+
+/* Undo a switch_to that returned the heap. Return the heap left. */
+static value leave_to(value heap)
+{
+    value left = primitive(MISER_PRIM_CURRENT_HEAP, 0, 0, 0, 0);
+
+    return primitive(MISER_PRIM_LEAVE_HEAP, heap, 0, 0, 0) == vm.nil ? left : 0;
+}
+
+static value owner(value v)
+{
+    return primitive(MISER_PRIM_OBJECT_HEAP, v, 0, 0, 0);
+}
+
+static value collect_local(value heap)
+{
+    return primitive(MISER_PRIM_COLLECT_HEAP, heap, 0, 0, 0);
+}
+
+/* Whether v is the list of n - 1 down to 0. */
+static int is_count(value v, int64_t n)
+{
+    while (n-- > 0) {
+        if (!is_cons(v) || car(v) != FIX(n)) {
+            return 0;
+        }
+        v = cdr(v);
+    }
+    return v == vm.nil;
+}
+
+static value count_down(int64_t n)
+{
+    value l = vm.nil;
+    int64_t i;
+
+    for (i = 0; i < n; i++) {
+        l = make_cons(th, FIX(i), l);
+    }
+    return l;
+}
+
+/* The bytes that all heaps have ever allocated. */
+static uint64_t allocated_in_all(void)
+{
+    return vm.heap.total_allocated + vm.heap.global.allocated + atomic_load(&vm.local_allocated);
+}
+
+/* A heap's local objects, which of them are shared and when, what a
+ * collection of the heap alone and one of everything do with either, and
+ * what becomes of them when the heap ends. */
+int test_local_heaps(void)
+{
+    value heap, other, box, shares, vector, number, copy, *r, *outside;
+    uint64_t total;
+    int i;
+
+    boot(1 << 20);
+    vm.heap.threshold = (size_t)-1;
+    r = th->regs.base;
+    CHECK(stack_reach(&th->regs, r, 3) == 0);
+    for (i = 0; i < 3; i++) {
+        r[i] = vm.nil;
+    }
+    th->sp = r + 3;
+    outside = root();
+    *outside = make_cons(th, vm.nil, vm.nil);
+    vector = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2));
+    CHECK(!vm.local_heaps && primitive(MISER_PRIM_CURRENT_HEAP, 0, 0, 0, 0) == vm.nil);
+    heap = keep(primitive(MISER_PRIM_MAKE_HEAP, vm.nil, vm.nil, make_fixnum(0), 0));
+    other = keep(primitive(MISER_PRIM_MAKE_HEAP, vm.nil, vm.nil, make_fixnum(0), 0));
+    CHECK(owner(heap) == vm.nil && heap_fact(heap, HEAP_CLAIMED) == FIX(0));
+    CHECK(primitive(MISER_PRIM_SET_HEAP_LIMITS, heap, FIX(0), FIX(0), 0) == vm.t);
+
+    CHECK(switch_to(heap) == vm.nil && primitive(MISER_PRIM_CURRENT_HEAP, 0, 0, 0, 0) == heap);
+    r[0] = count_down(1000);
+    r[1] = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 5000);
+    obj(r[1])[5000] = r[0];
+    count_down(100000);
+    CHECK(owner(r[0]) == heap && owner(r[1]) == heap && owner(FIX(1)) == vm.nil);
+
+    /* A collection of the heap alone. */
+    CHECK(collect_local(heap) == vm.t);
+    CHECK(is_count(r[0], 1000) && obj(r[1])[5000] == r[0] && owner(r[1]) == heap);
+    CHECK(fixnum_value(heap_fact(heap, HEAP_LIVE)) < 200000);
+
+    /* Its local objects can refer to any, and to each other without being
+     * shared. A number that another object would refer to is copied. */
+    CHECK(!heap_refuses(th, r[1], r[0], 0) && !heap_refuses(th, r[1], vector, 0));
+    CHECK(!heap_refuses(th, vector, FIX(1), 0) && !heap_refuses(th, vector, heap, 0));
+    CHECK(owner(r[0]) == heap && heap_fact(heap, HEAP_SHARES) == FIX(0));
+    number = make_double(th, 2.5e300);
+    CHECK(owner(number) == heap && heap_refuses(th, vector, number, 0));
+    copy = heap_admit(th, vector, number, 0);
+    CHECK(copy != number && owner(copy) == vm.nil && owner(number) == heap);
+    CHECK(is_double_float(copy) && obj(copy)[1] == obj(number)[1]);
+
+    /* What a global object would refer to is shared where it is, with
+     * all that it refers to, and nothing is allocated for that. */
+    total = allocated_in_all();
+    CHECK(!heap_refuses(th, vector, r[1], 0));
+    obj(vector)[1] = r[1];
+    CHECK(owner(r[1]) == vm.nil && owner(r[0]) == vm.nil && owner(cdr(r[0])) == vm.nil);
+    CHECK(heap_fact(heap, HEAP_SHARES) == FIX(1));
+    CHECK(fixnum_value(heap_fact(heap, HEAP_SHARED_BYTES)) >= 5000 * WORD_BYTES + 1000 * 16);
+    CHECK(allocated_in_all() - total < 1000);
+    CHECK(!heap_refuses(th, *outside, r[0], 0) && heap_fact(heap, HEAP_SHARES) == FIX(1));
+
+    /* A collection of the heap alone keeps the shared objects, also when
+     * its stack no longer refers to them, and frees the rest. The heap
+     * then gives up the memory that has only shared objects left. */
+    r[2] = count_down(10);
+    r[0] = r[1] = vm.nil;
+    count_down(100000);
+    CHECK(collect_local(heap) == vm.t);
+    CHECK(is_count(obj(obj(vector)[1])[5000], 1000) && is_count(r[2], 10));
+    CHECK(owner(r[2]) == heap && fixnum_value(heap_fact(heap, HEAP_LIVE)) <= BLOCK_BYTES);
+    CHECK(fixnum_value(heap_fact(heap, HEAP_CLAIMED)) <= 2 * BLOCK_BYTES);
+    collect();
+    CHECK(is_count(obj(obj(vector)[1])[5000], 1000) && is_count(r[2], 10));
+
+    /* An object that is local to another heap is like a global one. */
+    CHECK(switch_to(other) == heap);
+    r[0] = make_cons(th, vm.nil, vm.nil);
+    CHECK(owner(r[0]) == other && !heap_refuses(th, r[0], r[2], 0) && owner(r[2]) == vm.nil);
+    CHECK(owner(r[0]) == other && heap_fact(heap, HEAP_SHARES) == FIX(2));
+    CHECK(leave_to(heap) == other);
+
+    /* So is a new object in another heap than its parts. */
+    r[2] = count_down(10);
+    CHECK(leave_to(vm.nil) == heap);
+    copy = make_cons(th, r[2], vm.nil);
+    CHECK(owner(copy) == vm.nil && owner(r[2]) == vm.nil && is_count(car(copy), 10));
+    CHECK(heap_fact(heap, HEAP_SHARES) == FIX(3));
+    CHECK(switch_to(heap) == vm.nil);
+    r[2] = count_down(10);
+    copy = make_cons(th, r[2], vm.nil);
+    CHECK(owner(copy) == heap && owner(r[2]) == heap && heap_fact(heap, HEAP_SHARES) == FIX(3));
+
+    /* Only a collection of everything frees a shared object. */
+    obj(vector)[1] = vm.nil;
+    r[0] = r[2] = vm.nil;
+    collect();
+    /* Asking allocates the answer in the heap. */
+    CHECK(collect_local(heap) == vm.t && heap_fact(heap, HEAP_CLAIMED) == FIX(0));
+    CHECK(heap_fact(heap, HEAP_LIVE) == FIX(0));
+    r[0] = count_down(10);
+
+    /* A limit. */
+    primitive(MISER_PRIM_SET_HEAP_LIMITS, heap, FIX(0), FIX(2 * BLOCK_BYTES), 0);
+    for (i = 0; i < 100000 && (copy = make_cons(th, FIX(i), r[0])) != 0; i++) {
+        r[0] = copy;
+    }
+    CHECK(i > 1000 && i < 100000);
+    CHECK(fixnum_value(heap_fact(heap, HEAP_CLAIMED)) <= 2 * BLOCK_BYTES);
+    r[0] = count_down(0);
+    CHECK((r[0] = count_down(1000)) != 0 && is_count(r[0], 1000));
+
+    /* What the stack refers to outlives a heap, and another can take over
+     * what one has. */
+    CHECK(switch_to(other) == heap);
+    r[1] = count_down(500);
+    /* The stack holds the heap that it will return to, also while it
+     * allocates in neither. */
+    CHECK(primitive(MISER_PRIM_RELEASE_HEAP, heap, 0, 0, 0) == FIX(MISER_HEAP_IN_USE));
+    CHECK(switch_to(vm.nil) == other);
+    CHECK(primitive(MISER_PRIM_RELEASE_HEAP, other, 0, 0, 0) == FIX(MISER_HEAP_IN_USE));
+    CHECK(leave_to(other) == vm.nil && leave_to(heap) == other && leave_to(vm.nil) == heap);
+    CHECK(primitive(MISER_PRIM_RELEASE_HEAP, heap, 0, 0, 0) == vm.t);
+    CHECK(primitive(MISER_PRIM_RELEASE_HEAP, heap, 0, 0, 0) == vm.nil);
+    CHECK(switch_to(heap) == FIX(MISER_HEAP_DEAD) && heap_fact(heap, HEAP_LIVE) == 0);
+    CHECK(owner(r[0]) == vm.nil);
+    collect();
+    CHECK(is_count(r[0], 1000) && is_count(r[1], 500) && owner(r[1]) == other);
+
+    /* A message is copied into the mailbox of the heap it is sent to, and
+     * from there into the heap where it is received. Nothing of the
+     * sender's is shared for that, and what is global is not copied. */
+    heap = keep(primitive(MISER_PRIM_MAKE_HEAP, vm.nil, vm.nil, make_fixnum(0), 0));
+    box = keep(primitive(MISER_PRIM_MAKE_HEAP, vm.t, vm.nil, make_fixnum(0), 0));
+    CHECK(primitive(MISER_PRIM_RECEIVE_MESSAGE, box, 0, 0, 0) == MISER_UNBOUND_MARKER);
+    CHECK(switch_to(other) == vm.nil);
+    shares = heap_fact(other, HEAP_SHARES);
+    r[0] = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3);
+    obj(r[0])[1] = r[1];
+    obj(r[0])[2] = r[0];
+    obj(r[0])[3] = vector;
+    CHECK(primitive(MISER_PRIM_SEND_MESSAGE, heap, box, r[0], vm.nil) == vm.t);
+    CHECK(primitive(MISER_PRIM_SEND_MESSAGE, heap, box, FIX(7), vm.nil) == vm.t);
+    CHECK(primitive(MISER_PRIM_MESSAGE_COUNT, box, 0, 0, 0) == FIX(2));
+    CHECK(owner(r[0]) == other && owner(r[1]) == other);
+    CHECK(heap_fact(other, HEAP_SHARES) == shares && heap_fact(heap, HEAP_CLAIMED) == FIX(0));
+    CHECK(leave_to(vm.nil) == other);
+    collect();
+    CHECK(switch_to(heap) == vm.nil);
+    r[2] = primitive(MISER_PRIM_RECEIVE_MESSAGE, box, 0, 0, 0);
+    CHECK(r[2] != r[0] && owner(r[2]) == heap && obj(r[2])[2] == r[2] && obj(r[2])[3] == vector);
+    CHECK(obj(r[2])[1] != r[1] && owner(obj(r[2])[1]) == heap && is_count(obj(r[2])[1], 500));
+    CHECK(primitive(MISER_PRIM_RECEIVE_MESSAGE, box, 0, 0, 0) == FIX(7));
+    CHECK(primitive(MISER_PRIM_RECEIVE_MESSAGE, box, 0, 0, 0) == MISER_UNBOUND_MARKER);
+    CHECK(primitive(MISER_PRIM_MESSAGE_COUNT, box, 0, 0, 0) == FIX(0));
+    CHECK(collect_local(heap) == vm.t && is_count(obj(r[2])[1], 500) && is_count(r[1], 500));
+    /* A mailbox that has ended takes no message. */
+    CHECK(primitive(MISER_PRIM_RELEASE_HEAP, box, 0, 0, 0) == vm.t);
+    CHECK(primitive(MISER_PRIM_SEND_MESSAGE, heap, box, FIX(1), vm.nil) == FIX(MISER_HEAP_DEAD));
+    CHECK(leave_to(vm.nil) == heap);
+    end();
+    return 0;
+}
+
 /* Weak pointers, weak elements, and each kind of weak pair with every
  * combination of live and dead key and value, and a value that refers
  * to its own key. When a weak pointer's object dies, the collecting
@@ -677,7 +901,7 @@ static int large_allocated(value v)
 {
     const struct large *l;
 
-    for (l = vm.heap.large; l && (const value *)(l + 1) != obj(v); l = l->next) {
+    for (l = vm.heap.global.large; l && (const value *)(l + 1) != obj(v); l = l->next) {
     }
     return l != 0;
 }
@@ -849,6 +1073,75 @@ int test_minor_fibers(void)
 
 #undef SWITCH
 
+/* A collection of one local heap does not look at what its objects refer
+ * to outside it. A minor collection therefore traces the local objects
+ * that one kept, from the stack and from the HEAP object, and keeps the
+ * young global objects that only they refer to. A minor collection also
+ * keeps a message that only an older one refers to, and the copies of one
+ * that is being received when it runs. */
+int test_minor_local_heaps(void)
+{
+    enum { LENGTH = 20000 };
+    value heap, box, *r;
+    unsigned long minor;
+
+    boot(1 << 20);
+    vm.heap.threshold = (size_t)-1;
+    r = th->regs.base;
+    CHECK(stack_reach(&th->regs, r, 2) == 0);
+    r[0] = r[1] = vm.nil;
+    th->sp = r + 2;
+    heap = keep(primitive(MISER_PRIM_MAKE_HEAP, vm.nil, vm.nil, make_fixnum(0), 0));
+    box = keep(primitive(MISER_PRIM_MAKE_HEAP, vm.t, vm.nil, make_fixnum(0), 0));
+    CHECK(primitive(MISER_PRIM_SET_HEAP_LIMITS, heap, FIX(0), FIX(0), 0) == vm.t);
+    collect();
+
+    /* A young local object that the stack refers to. */
+    r[1] = fresh(1);
+    CHECK(switch_to(heap) == vm.nil);
+    r[0] = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2);
+    store(obj(r[0]), 1, r[1]);
+    r[1] = vm.nil;
+    CHECK(collect_local(heap) == vm.t && owner(r[0]) == heap);
+    CHECK(collect_young() && kept(obj(r[0])[1], 1) && owner(r[0]) == heap);
+
+    /* One that only the HEAP object refers to, which is old, and what is
+     * stored in it after the heap's collection. */
+    store(obj(heap), MISER_HEAP_DATA, alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2));
+    CHECK(collect_young());
+    CHECK(collect_local(heap) == vm.t);
+    CHECK(leave_to(vm.nil) == heap);
+    r[1] = fresh(2);
+    store(obj(obj(heap)[MISER_HEAP_DATA]), 1, r[1]);
+    r[1] = vm.nil;
+    CHECK(collect_young() && owner(obj(heap)[MISER_HEAP_DATA]) == heap);
+    CHECK(kept(obj(obj(heap)[MISER_HEAP_DATA])[1], 2));
+
+    /* A message is linked from the last one, which is old by then. */
+    CHECK(switch_to(heap) == vm.nil);
+    r[0] = count_down(LENGTH);
+    CHECK(primitive(MISER_PRIM_SEND_MESSAGE, heap, box, FIX(7), vm.nil) == vm.t);
+    CHECK(collect_young());
+    CHECK(primitive(MISER_PRIM_SEND_MESSAGE, heap, box, r[0], vm.nil) == vm.t);
+    CHECK(collect_young());
+    r[1] = cdr(obj(box)[MISER_HEAP_DATA]);
+    CHECK(is_cons(r[1]) && gc_is_live(r[1]) && gc_is_live(car(r[1])));
+    r[1] = vm.nil;
+    CHECK(leave_to(vm.nil) == heap);
+    CHECK(primitive(MISER_PRIM_RECEIVE_MESSAGE, box, 0, 0, 0) == FIX(7));
+    /* Every allocation that needs a new hole collects, mostly the young
+     * objects alone, while the list is copied out into the global heap. */
+    minor = vm.heap.minor_collections;
+    vm.heap.stress = 1;
+    r[1] = primitive(MISER_PRIM_RECEIVE_MESSAGE, box, 0, 0, 0);
+    vm.heap.stress = 0;
+    vm.heap.threshold = (size_t)-1;
+    CHECK(vm.heap.minor_collections >= minor + 4);
+    CHECK(r[1] != r[0] && owner(r[1]) == vm.nil && is_count(r[1], LENGTH));
+    end();
+    return 0;
+}
+
 /* A heap has minor collections while what it allocates dies young, the
  * smallest heap too, and grows no more for them: not even when a survivor
  * in each line, which soon dies, leaves allocation nothing to use again. */
@@ -939,11 +1232,11 @@ int test_room_statistics(void)
     e1[1] = e2[0] = fresh(2);
     e2[1] = fresh(3);
 
-    vm.heap.threshold = vm.heap.allocated + 128;
+    vm.heap.threshold = vm.heap.global.allocated + 128;
     gc_room_statistics(th, fin, a);
     CHECK(vm.heap.collections == base[6]);
     CHECK(a[3] == 128 && a[25] > 0);
-    vm.heap.threshold = vm.heap.allocated;
+    vm.heap.threshold = vm.heap.global.allocated;
     gc_room_statistics(th, vm.nil, b);
     CHECK(b[3] == 0);
     vm.heap.threshold = (size_t)-1;
@@ -8069,9 +8362,9 @@ int test_dx(void)
         I(RETURN);
         caller_dx = asm_end(&a, 6);
 
-        before = vm.heap.allocated;
+        before = vm.heap.global.allocated;
         CHECK_RESULT(call(caller_dx, 0), FIX(88));
-        CHECK(vm.heap.allocated == before && th->dxp == th->dx.base);
+        CHECK(vm.heap.global.allocated == before && th->dxp == th->dx.base);
     }
 
     /* Empty (exhausted-arena) DX stack falls back to heap and trims safely. */

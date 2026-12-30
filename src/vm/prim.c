@@ -1201,6 +1201,9 @@ static int make_template(struct thread *th, value *args, value *result)
     n = header_length(obj(args[2])[0]);
     length = header_length(obj(args[3])[0]);
     words = MISER_TEMPLATE_FIXED_WORDS + n + (length + 7) / 8;
+    if (th->guard & GUARD_OBJECTS) {
+        heap_share_parts(th, obj(args[2]) + 1, n, args[0]);
+    }
     p = alloc_raw(th, words, make_header(MISER_WIDETAG_TEMPLATE, 0, n));
     if (!p) {
         return heap_exhausted(th, words);
@@ -1226,15 +1229,17 @@ static int heap_statistics(struct thread *th, value *result)
     value v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 6);
     size_t unused = (th->small.limit - th->small.ptr) + (th->medium.limit - th->medium.ptr) +
                     (th->conses.limit - th->conses.ptr);
-    size_t allocated;
+    uint64_t allocated, total;
 
     if (!v) {
         return heap_exhausted(th, 7);
     }
     world_lock();
-    allocated = vm.heap.allocated > unused ? vm.heap.allocated - unused : 0;
+    total = vm.heap.total_allocated + vm.heap.global.allocated + atomic_load(&vm.local_allocated);
+    total = total > unused ? total - unused : 0;
+    allocated = vm.heap.global.allocated > unused ? vm.heap.global.allocated - unused : 0;
     obj(v)[1] = make_fixnum((int64_t)allocated);
-    obj(v)[2] = make_fixnum((int64_t)(vm.heap.total_allocated + allocated));
+    obj(v)[2] = make_fixnum((int64_t)total);
     obj(v)[3] = make_fixnum((int64_t)(vm.heap.live + vm.heap.survived));
     obj(v)[4] = make_fixnum((int64_t)vm.heap.collections);
     obj(v)[5] = make_fixnum(vm.heap.gc_time);
@@ -1310,6 +1315,15 @@ static value *caller(struct thread *th, value *fp, value *fn, int64_t *pc)
     return th->regs.base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
 }
 
+/* What can name the function fn once its frame is gone: its code, if it
+ * is a closure on a dynamic-extent stack. */
+static value lasting_function(value fn)
+{
+    return is_headered(fn) && (word_load(obj(fn)) & HEADER_FLAG(MISER_FLAG_DX))
+               ? tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG)
+               : fn;
+}
+
 /* FRAMES: (start count), for backtraces. Frame 0 is the one running
  * CALL-PRIM, whose state SAVE() stored; the base frame's caller is NIL. */
 static int frames(struct thread *th, value *args, value *result)
@@ -1330,6 +1344,10 @@ static int frames(struct thread *th, value *args, value *result)
     }
     want = (uint64_t)fixnum_value(args[1]);
     for (n = 0, f = fn, p = fp; n < want && f != vm.nil; n++) {
+        if (th->guard & GUARD_OBJECTS) {
+            v = lasting_function(f);
+            heap_share_parts(th, &v, 1, vm.nil);
+        }
         p = caller(th, p, &f, &q);
     }
     v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2 * n);
@@ -1337,14 +1355,20 @@ static int frames(struct thread *th, value *args, value *result)
         return heap_exhausted(th, layout_words(MISER_WIDETAG_SIMPLE_VECTOR, 2 * n));
     }
     for (i = 0; i < n; i++) {
-        obj(v)[1 + 2 * i] = is_headered(fn) && (word_load(obj(fn)) & HEADER_FLAG(MISER_FLAG_DX))
-                                ? tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG)
-                                : fn;
+        obj(v)[1 + 2 * i] = lasting_function(fn);
         obj(v)[2 + 2 * i] = make_fixnum(pc);
         fp = caller(th, fp, &fn, &pc);
     }
     *result = v;
     return PRIM_OK;
+}
+
+static void store_template(value *vector, size_t i, value fn)
+{
+    value v = tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG);
+
+    heap_share_stopped(v);
+    store(vector, i, v);
 }
 
 /* THREAD-FRAMES: (buffer depth). As for a collection, stopped and safe
@@ -1384,7 +1408,7 @@ static int thread_frames(struct thread *th, value *args, value *result)
         count = used++;
         fn = t->sampled_fn;
         if (fn && fn != vm.nil) {
-            store(vector, 1 + used++, tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG));
+            store_template(vector, 1 + used++, fn);
             buffer[used++] = make_fixnum(t->sample_us);
         } else {
             store(vector, 1 + used++, vm.nil);
@@ -1397,7 +1421,7 @@ static int thread_frames(struct thread *th, value *args, value *result)
             if (capacity - used < 2) {
                 goto done;
             }
-            store(vector, 1 + used++, tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG));
+            store_template(vector, 1 + used++, fn);
             buffer[used++] = make_fixnum(pc);
             fp = caller(t, fp, &fn, &pc);
         }
@@ -1425,6 +1449,9 @@ static int frame_catches(struct thread *th, value *result)
         entry -= ENTRY_WORDS;
         if (entry[ENTRY_KIND] == make_fixnum(KIND_CATCH) &&
             fixnum_value(entry[ENTRY_FP]) < fp - th->regs.base) {
+            if (th->guard & GUARD_OBJECTS) {
+                heap_share_parts(th, &entry[ENTRY_DATUM], 1, vm.nil);
+            }
             n++;
         }
     }
@@ -1557,6 +1584,21 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_MIGRATE_STACK:
     case MISER_PRIM_FIBER_CLEANUP_HOLD:
         return fiber_prim(th, prim, args, result);
+    case MISER_PRIM_MAKE_HEAP:
+    case MISER_PRIM_CURRENT_HEAP:
+    case MISER_PRIM_SWITCH_HEAP:
+    case MISER_PRIM_RELEASE_HEAP:
+    case MISER_PRIM_COLLECT_HEAP:
+    case MISER_PRIM_OBJECT_HEAP:
+    case MISER_PRIM_LOCAL_HEAP_STATISTICS:
+    case MISER_PRIM_SET_HEAP_LIMITS:
+    case MISER_PRIM_SHARE_OBJECT:
+    case MISER_PRIM_SEND_MESSAGE:
+    case MISER_PRIM_LEAVE_HEAP:
+    case MISER_PRIM_RECEIVE_MESSAGE:
+    case MISER_PRIM_MESSAGE_COUNT:
+    case MISER_PRIM_HEAPS_TAKEN:
+        return heap_prim(th, prim, args, result);
     case MISER_PRIM_MAKE_THREAD:
     case MISER_PRIM_JOIN_THREAD:
     case MISER_PRIM_CURRENT_THREAD:
@@ -1576,8 +1618,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
             return prim_type_error(th, args[0], MISER_CLASS_SYMBOL);
         }
         if (prim == MISER_PRIM_SET_SYMBOL_VALUE) {
-            set_special(th, args[0], args[1]);
-            *result = args[1];
+            *result = heap_admit(th, args[0], args[1], 1);
+            set_special(th, args[0], *result);
         } else {
             *result = word_load(special_cell(th, args[0]));
         }
@@ -1615,7 +1657,7 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
             return prim_type_error(th, args[0], MISER_CLASS_FIXNUM);
         }
         if (prim == MISER_PRIM_SET_ROOT) {
-            word_store(&vm.roots[fixnum_value(args[0])], args[1]);
+            word_store(&vm.roots[fixnum_value(args[0])], heap_admit(th, vm.nil, args[1], 0));
         }
         *result = word_load(&vm.roots[fixnum_value(args[0])]);
         return PRIM_OK;

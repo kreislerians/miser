@@ -86,10 +86,21 @@ void world_yield(struct thread *th)
     }
 }
 
+static int in_large(const struct large *l, const void *p)
+{
+    for (; l; l = l->next) {
+        if (p == (const void *)(l + 1)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* With the world stopped. */
 static int in_heap_or_image(const void *p)
 {
     const struct chunk *c;
-    const struct large *l;
+    const struct local_heap *h;
 
     if (in_image(p)) {
         return 1;
@@ -99,12 +110,12 @@ static int in_heap_or_image(const void *p)
             return 1;
         }
     }
-    for (l = vm.heap.large; l; l = l->next) {
-        if (p == (const void *)(l + 1)) {
+    for (h = vm.heaps; h; h = h->next) {
+        if (in_large(h->space.large, p)) {
             return 1;
         }
     }
-    return 0;
+    return in_large(vm.heap.global.large, p);
 }
 
 static void request_stop(struct thread *th, int flags)
@@ -116,12 +127,15 @@ static void request_stop(struct thread *th, int flags)
     for (t = vm.threads; t; t = t->next) {
         if (t != th && t->state == THREAD_RUNNING) {
             if (flags & PENDING_SAMPLE) {
-                /* No collection can intervene before start_world. Read only
-                 * the saved function, not the stack or the function's slots. */
-                t->sampled_fn = atomic_load_explicit(&t->fn, memory_order_relaxed);
                 t->sample_us = os_real_time();
             }
             atomic_fetch_or(&t->pending, flags);
+            if (flags & PENDING_SAMPLE) {
+                /* Until start_world, only t can collect, and only a local
+                 * heap, which keeps this once t can see the request. Read
+                 * only the saved function, not the stack or its slots. */
+                t->sampled_fn = atomic_load_explicit(&t->fn, memory_order_relaxed);
+            }
         }
     }
     while (vm.running > 1) {
@@ -219,6 +233,9 @@ static void thread_main(void *arg)
     world_lock();
     fiber_thread_detach(th, &orphan);
     dx_stack_detach_locked(&th->dx);
+    gc_release_stash(th);
+    vm.heap.shared += th->uncounted;
+    th->uncounted = 0;
     th->state = THREAD_EXITED;
     vm.running--;
     os_cond_broadcast(vm.world_changed);
@@ -243,6 +260,7 @@ static int make_thread(struct thread *th, value function, value *result)
     if (make_safepoint(th) != 0) {
         return prim_heap_error(th, 64 * WORD_BYTES);
     }
+    heap_share(th, function);
     t = calloc(1, sizeof *t);
     if (!t || thread_setup(t, stack_bytes, THREAD_SAFE) != 0) {
         free(t);
@@ -523,8 +541,8 @@ static int unpark(struct thread *th, value *args, value *result)
  * old new), and ATOMIC-ADD: (object index delta). */
 static int atomic_prim(struct thread *th, unsigned prim, value *args, value *result)
 {
-    value *word, old;
-    int status = PRIM_OK;
+    value *word, old, new;
+    int status = PRIM_OK, special;
 
     if (prim == MISER_PRIM_CAS_SYMBOL_VALUE) {
         if (!is_type(args[0], MISER_WIDETAG_SYMBOL)) {
@@ -550,12 +568,13 @@ static int atomic_prim(struct thread *th, unsigned prim, value *args, value *res
         *result = old + args[2];
         return PRIM_OK;
     }
-    old = prim == MISER_PRIM_CAS_SYMBOL_VALUE ? args[1] : args[2];
-    if (word_cas(word, &old, prim == MISER_PRIM_CAS_SYMBOL_VALUE ? args[2] : args[3])) {
+    special = prim == MISER_PRIM_CAS_SYMBOL_VALUE;
+    new = heap_admit(th, args[0], args[special ? 2 : 3], special);
+    old = args[special ? 1 : 2];
+    if (word_cas(word, &old, new)) {
         if (is_cons(args[0])) {
             remember_cons(word);
-        } else if (prim != MISER_PRIM_CAS_SYMBOL_VALUE ||
-                   word == &obj(args[0])[MISER_SYMBOL_VALUE]) {
+        } else if (!special || word == &obj(args[0])[MISER_SYMBOL_VALUE]) {
             /* Not a thread-local cell, which is a root. */
             remember(obj(args[0]), word);
         }

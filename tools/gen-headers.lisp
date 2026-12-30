@@ -137,10 +137,17 @@ Run as: sbcl --non-interactive --no-userinit --load src/layout.lisp --load tools
   (%write-name-list stream "MISER_TRAP_LIST" layout:*traps*)
   (%write-numbered stream "Primitives" "MISER_PRIM" layout:*primitives*)
   (%write-name-list stream "MISER_PRIMITIVE_LIST" layout:*primitives*)
-  (format stream "~%/* What SWITCH-STACK returns when it makes no switch. */~%")
+  (%write-failures stream "What SWITCH-STACK returns when it makes no switch." "MISER_SWITCH"
+                   layout:*switch-failures*)
+  (%write-failures stream "What a primitive returns when it cannot use a local heap."
+                   "MISER_HEAP" layout:*heap-failures*))
+
+(defun %write-failures (stream title prefix failures)
+  "Number the reasons FAILURES, as (name doc), from -1 down."
+  (format stream "~%/* ~A */~%" title)
   (let ((number 0))
-    (dolist (entry layout:*switch-failures*)
-      (%define stream (format nil "MISER_SWITCH_~A" (%c-name (first entry)))
+    (dolist (entry failures)
+      (%define stream (format nil "~A_~A" prefix (%c-name (first entry)))
                (format nil "(~D)" (decf number)) (second entry)))))
 
 (defun %write-layout-header (stream)

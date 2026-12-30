@@ -1083,6 +1083,18 @@ static int place(value v)
     return 1;
 }
 
+static int is_placed(void *context, value v)
+{
+    (void)context;
+    return placed(v);
+}
+
+static int place_value(void *context, value v)
+{
+    (void)context;
+    return place(v);
+}
+
 /* The word that refers to v in the new image. */
 static value moved(value v)
 {
@@ -1146,7 +1158,7 @@ static int trace_weak(void)
     int again = 0;
 
     for (i = 0; i < sv.weak_vectors.count; i++) {
-        again |= weak_trace(obj(sv.weak_vectors.items[i]), placed, place);
+        again |= weak_trace(obj(sv.weak_vectors.items[i]), is_placed, place_value, 0);
     }
     return again;
 }
@@ -1574,11 +1586,13 @@ static size_t write_object(value *p)
         /* Bindings are in threads, and indices are given out afresh. */
         q[0] &= ~((value)0xFFFF << TLS_INDEX_SHIFT);
     } else if (w == MISER_WIDETAG_WEAK_POINTER || w == MISER_WIDETAG_WEAK_VECTOR) {
-        weak_clear(q, placed);
+        weak_clear(q, is_placed, 0);
     } else if (w == MISER_WIDETAG_FOREIGN_POINTER) {
         q[MISER_FOREIGN_POINTER_ADDRESS] = 0;
     } else if (w == MISER_WIDETAG_STACK) {
         q[MISER_STACK_CONTEXT] = 0;
+    } else if (w == MISER_WIDETAG_HEAP) {
+        q[MISER_HEAP_CONTEXT] = 0;
     } else if (w == MISER_WIDETAG_TEMPLATE && sv.omit_cold) {
         q[MISER_TEMPLATE_DEBUG_INFO] = vm.nil;
     } else if (w == MISER_WIDETAG_TEMPLATE && sv.rebuild_cold) {

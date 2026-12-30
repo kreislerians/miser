@@ -106,6 +106,7 @@ worlds of every subset, so their image headers must not change."
     ("ext/miser-jit.lisp" :host t :target t)
     ("kernel/early-macros.lisp" :host t :target t)
     ("kernel/widetags.lisp" :host t :target t)
+    ("kernel/heaps.lisp" :host nil :target t)
     ("kernel/environment.lisp" :host nil :target t)
     ("kernel/macros.lisp" :host t :target t)
     ("kernel/setf.lisp" :host t :target t)

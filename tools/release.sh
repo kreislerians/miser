@@ -193,7 +193,7 @@ package() {
         die "cannot compile MISER-THREAD"
     fi
     if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-fiber.tape" \
-           src/ext/miser-fiber.lisp src/threads/fibers.lisp \
+           src/ext/miser-fiber.lisp src/threads/heaps.lisp src/threads/fibers.lisp \
            > build/package/fiber.log 2>&1 \
        || [ ! -f "$directory/modules/miser-fiber.tape" ]; then
         cat build/package/fiber.log >&2

@@ -16,6 +16,15 @@
  *
  * Only a full collection traces image objects, marking them in a separate
  * bitmap. Other collections treat all image objects as live.
+ *
+ * The local objects of a local heap are also collected alone, by the
+ * thread that runs the heap's home and without stopping the others:
+ * marking starts from that thread's stack, and only the heap's local
+ * objects are marked and only its blocks swept (gc_collect_heap). Its
+ * shared objects stay where they are until a major collection, which
+ * traces everything, finds them dead. Such a collection leaves the local
+ * objects that it keeps young, since it has not looked at what they refer
+ * to outside the heap: the next collection of everything traces them.
  */
 
 #include <stdio.h>
@@ -183,22 +192,8 @@ uint64_t layout_bytes(unsigned widetag, uint64_t info)
     return words >= most / WORD_BYTES ? most : words * WORD_BYTES;
 }
 
-/* The state of one collection. Weak pointers and weak vectors found
- * by marking are chained through their link words: 0 means not
- * chained, and 1 ends a chain. */
-static struct {
-    value *stack;
-    size_t depth;
-    size_t capacity;
-    value *weak_pointers;
-    value *weak_vectors;
-    size_t live;
-    uint64_t *image_marks;    /* a bit per word of the image, in a full collection */
-    int weakening;            /* true during gc_weaken_from_roots pass */
-} gc;
-
 /* Ephemeron pairs waiting for an unmarked key or value to become live. */
-static struct {
+struct waiting {
     struct waiter {
         value *half;          /* the object that the pair waits for */
         const value *other;   /* the word of the half to mark then */
@@ -208,21 +203,37 @@ static struct {
     size_t *buckets;          /* the first waiter of each, plus 1 */
     unsigned bits;            /* the number of buckets is 2^bits */
     int overflow;             /* fall back to weak_trace if allocation fails */
-} waiting;
+};
+
+/* The state of one collection. Weak pointers and weak vectors found
+ * by marking are chained through their link words: 0 means not
+ * chained, and 1 ends a chain. A collection of a local heap alone takes
+ * every object that is not local to the heap to be live, and does not
+ * trace it, since it cannot refer to one that is. */
+struct collector {
+    struct local_heap *heap;  /* the only heap to collect, or 0 for everything */
+    value *stack;
+    size_t depth;
+    size_t capacity;
+    value *weak_pointers;
+    value *weak_vectors;
+    size_t live;
+    uint64_t *image_marks;    /* a bit per word of the image, in a full collection */
+    int weakening;            /* true during gc_weaken_from_roots pass */
+    int dx;                   /* gc_share met an object on a dynamic-extent stack */
+    struct waiting waiting;
+};
+
+/* The collector of everything, used with the world stopped. */
+static struct collector gc;
 
 void gc_free(void)
 {
     free(gc.stack);
     free(gc.image_marks);
-    free(waiting.waiters);
-    free(waiting.buckets);
+    free(gc.waiting.waiters);
+    free(gc.waiting.buckets);
     memset(&gc, 0, sizeof gc);
-    memset(&waiting, 0, sizeof waiting);
-}
-
-static size_t granule(const struct block *b, const void *p)
-{
-    return ((uintptr_t)p - (uintptr_t)b) / WORD_BYTES;
 }
 
 static struct block *chunk_block(const struct chunk *c, unsigned i)
@@ -236,15 +247,31 @@ static int heap_pointer(value v)
 }
 
 /* In a full collection, the bit of the image's word at p. */
-static int image_marked(const value *p)
+static int image_marked(const struct collector *c, const value *p)
 {
     size_t i = image_offset(p) / WORD_BYTES;
 
-    return gc.image_marks[i / 64] >> (i % 64) & 1;
+    return c->image_marks[i / 64] >> (i % 64) & 1;
 }
 
-int gc_is_live(value v)
+/* Whether c, which collects one heap, leaves the object at p in b alone:
+ * another heap owns it, or it is shared. Nothing else in b may be looked
+ * at then. And the same for a large object, which has no owner once it
+ * is shared. */
+static int spared(const struct collector *c, const struct block *b, const value *p)
 {
+    return c->heap && (atomic_load_explicit(&b->heap, memory_order_relaxed) != c->heap ||
+                       block_shares(b, p));
+}
+
+static int spared_large(const struct collector *c, const struct large *l)
+{
+    return c->heap && atomic_load_explicit(&l->heap, memory_order_relaxed) != c->heap;
+}
+
+static int is_live(void *context, value v)
+{
+    const struct collector *c = context;
     value *p;
     struct block *b;
     size_t g;
@@ -254,12 +281,12 @@ int gc_is_live(value v)
     }
     p = object_address(v);
     if (in_image(p)) {
-        return !gc.image_marks || image_marked(p);
+        return !c->image_marks || image_marked(c, p);
     }
     if (in_dx_arena(p)) {
         const struct dx_slot *slot = dx_slot_of(p);
 
-        if (gc.weakening) {
+        if (c->weakening) {
             return 0;
         }
         if (slot->thread) {
@@ -267,37 +294,65 @@ int gc_is_live(value v)
         }
         if (slot->fiber) {
             return (uintptr_t)p < (uintptr_t)slot->fiber->context.dxp &&
-                   gc_is_live(slot->fiber->object);
+                   is_live(context, slot->fiber->object);
         }
         return 0;
     }
     if (!is_cons(v) && (p[0] & HEADER_FLAG(MISER_FLAG_LARGE))) {
-        return ((struct large *)p - 1)->mark != 0;
+        const struct large *l = (struct large *)p - 1;
+
+        return spared_large(c, l) || l->mark != 0;
     }
     b = block_of(p);
     g = granule(b, p);
-    return b->marks[g / 64] >> (g % 64) & 1;
+    return spared(c, b, p) || (b->marks[g / 64] >> (g % 64) & 1);
 }
 
-static void push(value v)
+int gc_is_live(value v)
 {
-    if (gc.depth == gc.capacity) {
-        size_t n = gc.capacity ? 2 * gc.capacity : 1024;
-        value *s = realloc(gc.stack, n * sizeof *s);
+    return is_live(&gc, v);
+}
+
+static void push(struct collector *c, value v)
+{
+    if (c->depth == c->capacity) {
+        size_t n = c->capacity ? 2 * c->capacity : 1024;
+        value *s = realloc(c->stack, n * sizeof *s);
 
         if (!s) {
             vm_fatal("out of memory for the mark stack");
         }
-        gc.stack = s;
-        gc.capacity = n;
+        c->stack = s;
+        c->capacity = n;
     }
-    gc.stack[gc.depth++] = v;
+    c->stack[c->depth++] = v;
 }
 
-static int needs_scan(const value *p, const struct shape *s)
+/* Raise a line to a LINE_ state, which leaves a shared line alone. */
+static void raise_line(unsigned char *line, unsigned state)
+{
+    if (*line < state) {
+        *line = (unsigned char)state;
+    }
+}
+
+/* Raise the lines of the object of that many words at granule g of b,
+ * which most often is one line. */
+static void set_lines(struct block *b, size_t g, size_t words, unsigned state)
+{
+    size_t line = g / (LINE_BYTES / WORD_BYTES);
+    size_t last_line = (g + words - 1) / (LINE_BYTES / WORD_BYTES);
+
+    raise_line(&b->lines[line], state);
+    while (line < last_line) {
+        raise_line(&b->lines[++line], state);
+    }
+}
+
+static int needs_scan(const struct collector *c, const value *p, const struct shape *s)
 {
     return s->tagged || s->weak || s->tail_start < s->tail_end ||
-           header_widetag(p[0]) == MISER_WIDETAG_STACK || waiting.count;
+           header_widetag(p[0]) == MISER_WIDETAG_STACK || c->waiting.count;
 }
 
 /* Mark the object v refers to, if it is in the heap, or in the image in
@@ -305,82 +360,71 @@ static int needs_scan(const value *p, const struct shape *s)
  * stack objects are scanned by trace_dx; a live pointer into a suspended
  * fiber's DX stack marks that fiber so its stacks stay alive. Stale popped
  * or retired DX pointers are ignored. Return 1 if this marked an object. */
-static int mark(value v)
+static int mark(void *context, value v)
 {
+    struct collector *c = context;
     value *p;
     struct block *b;
     struct shape s;
-    size_t g, line, last_line;
+    size_t g;
+    int to_scan = 1;
 
     if (!is_pointer(v)) {
         return 0;
     }
     p = object_address(v);
     if (in_image(p)) {
-        if (!gc.image_marks || image_marked(p)) {
+        if (!c->image_marks || image_marked(c, p)) {
             return 0;
         }
         g = image_offset(p) / WORD_BYTES;
-        gc.image_marks[g / 64] |= (uint64_t)1 << (g % 64);
-        if (is_cons(v)) {
-            push(v);
-        } else {
+        c->image_marks[g / 64] |= (uint64_t)1 << (g % 64);
+        if (!is_cons(v)) {
             object_shape(p, &s);
-            if (needs_scan(p, &s)) {
-                push(v);
-            }
+            to_scan = needs_scan(c, p, &s);
         }
-        return 1;
-    }
-    if (in_dx_arena(p)) {
-        if (!gc.weakening) {
+    } else if (in_dx_arena(p)) {
+        if (!c->weakening) {
             const struct dx_slot *slot = dx_slot_of(p);
 
             if (slot->fiber && (uintptr_t)p < (uintptr_t)slot->fiber->context.dxp) {
-                return mark(slot->fiber->object);
+                return mark(context, slot->fiber->object);
             }
         }
         return 0;
-    }
-    if (is_cons(v)) {
+    } else if (is_cons(v)) {
         b = block_of(p);
         g = granule(b, p);
-        if (b->marks[g / 64] >> (g % 64) & 1) {
+        if (spared(c, b, p) || (b->marks[g / 64] >> (g % 64) & 1)) {
             return 0;
         }
         b->marks[g / 64] |= (uint64_t)1 << (g % 64);
-        b->lines[g / (LINE_BYTES / WORD_BYTES)] = 1;
-        gc.live += 2 * WORD_BYTES;
-        push(v);
-        return 1;
-    }
-    if (p[0] & HEADER_FLAG(MISER_FLAG_LARGE)) {
+        raise_line(&b->lines[g / (LINE_BYTES / WORD_BYTES)], LINE_MARKED);
+        c->live += 2 * WORD_BYTES;
+    } else if (p[0] & HEADER_FLAG(MISER_FLAG_LARGE)) {
         struct large *l = (struct large *)p - 1;
 
-        if (l->mark) {
+        if (spared_large(c, l) || l->mark) {
             return 0;
         }
         l->mark = 1;
-        gc.live += l->bytes;
+        c->live += l->bytes;
         object_shape(p, &s);
-        if (needs_scan(p, &s)) {
-            push(v);
+        to_scan = needs_scan(c, p, &s);
+    } else {
+        b = block_of(p);
+        g = granule(b, p);
+        if (spared(c, b, p) || (b->marks[g / 64] >> (g % 64) & 1)) {
+            return 0;
         }
-        return 1;
+        b->marks[g / 64] |= (uint64_t)1 << (g % 64);
+        object_shape(p, &s);
+        set_lines(b, g, s.words, LINE_MARKED);
+        c->live += s.words * WORD_BYTES;
+        to_scan = needs_scan(c, p, &s);
     }
-    b = block_of(p);
-    g = granule(b, p);
-    if (b->marks[g / 64] >> (g % 64) & 1) {
-        return 0;
-    }
-    b->marks[g / 64] |= (uint64_t)1 << (g % 64);
-    object_shape(p, &s);
-    line = g / (LINE_BYTES / WORD_BYTES);
-    last_line = (g + s.words - 1) / (LINE_BYTES / WORD_BYTES);
-    memset(b->lines + line, 1, last_line - line + 1);
-    gc.live += s.words * WORD_BYTES;
-    if (needs_scan(p, &s)) {
-        push(v);
+    if (to_scan) {
+        push(c, v);
     }
     return 1;
 }
@@ -409,12 +453,12 @@ int strong_word(const struct shape *s, size_t i)
     return (i < 32 && (s->tagged >> i & 1)) || (i >= s->weak_end && i < s->tail_end);
 }
 
-static void trace_range(const value *p, size_t n, int (*keep)(value))
+static void trace_range(const value *p, size_t n, value_function keep, void *context)
 {
     size_t i;
 
     for (i = 0; i < n; i++) {
-        keep(p[i]);
+        keep(context, p[i]);
     }
 }
 
@@ -422,7 +466,7 @@ static void trace_range(const value *p, size_t n, int (*keep)(value))
  * introduces a cons (info == 0 -> 1 cons) or a run of info conses; any
  * other word is an ordinary object header. Strings promoted to indirect
  * keep their original ASCII-sized slot on the DX stack. */
-static void trace_dx(const struct stack *dx, const value *dxp, int (*keep)(value))
+static void trace_dx(const struct stack *dx, const value *dxp, value_function keep, void *context)
 {
     const value *p = dx->base;
 
@@ -434,7 +478,7 @@ static void trace_dx(const struct stack *dx, const value *dxp, int (*keep)(value
             size_t n = (size_t)header_info(h);
             size_t words = (n ? n : 1) * 2;
 
-            trace_range(p + 1, words, keep);
+            trace_range(p + 1, words, keep, context);
             p += 1 + words;
         } else {
             struct shape s;
@@ -444,11 +488,11 @@ static void trace_dx(const struct stack *dx, const value *dxp, int (*keep)(value
             object_shape(p, &s);
             for (mask = s.tagged >> 1, i = 1; mask; i++, mask >>= 1) {
                 if (mask & 1) {
-                    keep(p[i]);
+                    keep(context, p[i]);
                 }
             }
             for (i = s.weak_end; i < s.tail_end; i++) {
-                keep(p[i]);
+                keep(context, p[i]);
             }
             step = w == MISER_WIDETAG_STRING && (h & HEADER_FLAG(MISER_FLAG_INDIRECT))
                        ? layout_words(MISER_WIDETAG_STRING, header_info(h))
@@ -459,7 +503,7 @@ static void trace_dx(const struct stack *dx, const value *dxp, int (*keep)(value
 }
 
 /* Trace a MISER_WIDETAG_STACK object's entry function and parked stacks. */
-static void trace_stack(const value *p, int (*keep)(value))
+static void trace_stack(const value *p, value_function keep, void *context)
 {
     const struct fiber *f = (const struct fiber *)(uintptr_t)p[MISER_STACK_CONTEXT];
 
@@ -467,22 +511,25 @@ static void trace_stack(const value *p, int (*keep)(value))
         int st = fiber_meta_state(atomic_load_explicit(&f->meta, memory_order_relaxed));
 
         if (st == MISER_STACK_STATE_NEW) {
-            keep(f->fn);
+            keep(context, f->fn);
         } else if (st == MISER_STACK_STATE_SUSPENDED) {
             trace_range(f->context.regs.base,
-                        (size_t)(f->context.sp - f->context.regs.base), keep);
+                        (size_t)(f->context.sp - f->context.regs.base), keep, context);
             trace_range(f->context.binds.base,
-                        (size_t)(f->context.bsp - f->context.binds.base), keep);
+                        (size_t)(f->context.bsp - f->context.binds.base), keep, context);
             trace_range(f->context.ctl.base,
-                        (size_t)(f->context.csp - f->context.ctl.base), keep);
-            trace_dx(&f->context.dx, f->context.dxp, keep);
-            keep(f->fn);
+                        (size_t)(f->context.csp - f->context.ctl.base), keep, context);
+            trace_dx(&f->context.dx, f->context.dxp, keep, context);
+            keep(context, f->fn);
+            if (f->context.heap) {
+                keep(context, f->context.heap->object);
+            }
         }
     }
 }
 
 /* Chain weak objects for the weak phases and trace parked fiber stacks. */
-static void scan_special(value *p)
+static void scan_special(struct collector *c, value *p)
 {
     unsigned w = header_widetag(p[0]);
 
@@ -490,15 +537,15 @@ static void scan_special(value *p)
         return;
     }
     if (w == MISER_WIDETAG_WEAK_POINTER) {
-        chain(p, &gc.weak_pointers);
+        chain(p, &c->weak_pointers);
     } else if (w == MISER_WIDETAG_WEAK_VECTOR && weakness(p[0])) {
-        chain(p, &gc.weak_vectors);
-    } else if (w == MISER_WIDETAG_STACK && !gc.weakening) {
-        trace_stack(p, mark);
+        chain(p, &c->weak_vectors);
+    } else if (w == MISER_WIDETAG_STACK && !c->weakening) {
+        trace_stack(p, mark, c);
     }
 }
 
-static void scan(value v)
+static void scan(struct collector *c, value v)
 {
     value *p = object_address(v);
     struct shape s;
@@ -506,27 +553,119 @@ static void scan(value v)
     size_t i;
 
     if (is_cons(v)) {
-        mark(p[1]);
-        mark(p[0]);
+        mark(c, p[1]);
+        mark(c, p[0]);
         return;
     }
     object_shape(p, &s);
-    scan_special(p);
+    scan_special(c, p);
     for (mask = s.tagged >> 1, i = 1; mask; i++, mask >>= 1) {
         if (mask & 1) {
-            mark(p[i]);
+            mark(c, p[i]);
         }
     }
     for (i = s.weak_end; i < s.tail_end; i++) {
-        mark(p[i]);
+        mark(c, p[i]);
     }
 }
 
-static void drain(void)
+static void drain(struct collector *c)
 {
-    while (gc.depth > 0) {
-        scan(gc.stack[--gc.depth]);
+    while (c->depth > 0) {
+        scan(c, c->stack[--c->depth]);
     }
+}
+
+void block_unshare(struct block *b)
+{
+    free(b->shared);
+    b->shared = 0;
+}
+
+/* Whether v is a local object of the heap of c. */
+static int is_local(const struct collector *c, value v)
+{
+    return value_heap(v) == c->heap && is_unshared(v);
+}
+
+/* Record that the object of that many words at p in b is shared. */
+static void set_shared(struct collector *c, struct block *b, const value *p, size_t words)
+{
+    size_t g = granule(b, p);
+
+    if (!b->shared && !(b->shared = calloc(GRANULES_PER_BLOCK / 64, sizeof *b->shared))) {
+        vm_fatal("out of memory for the shared objects of a block");
+    }
+    b->shared[g / 64] |= (uint64_t)1 << (g % 64);
+    set_lines(b, g, words, LINE_SHARED);
+    c->live += words * WORD_BYTES;
+}
+
+/* Push v if it is a local object of the heap of c. An object on a
+ * dynamic-extent stack has no mark to say that it is shared, so only note
+ * that there is one. */
+static void share_word(struct collector *c, value v)
+{
+    if (is_local(c, v)) {
+        push(c, v);
+    } else if (is_pointer(v) && in_dx_arena(object_address(v))) {
+        c->dx = 1;
+    }
+}
+
+/* Share the object v, local to the heap of c, and push the local objects
+ * that it refers to, weakly or not. A STACK is never one: fibers are made
+ * in the global heap. */
+static void share(struct collector *c, value v)
+{
+    value *p = object_address(v);
+    struct shape s;
+    size_t i;
+
+    if (is_cons(v)) {
+        set_shared(c, block_of(p), p, 2);
+        share_word(c, p[0]);
+        share_word(c, p[1]);
+        return;
+    }
+    object_shape(p, &s);
+    if (p[0] & HEADER_FLAG(MISER_FLAG_LARGE)) {
+        struct large *l = (struct large *)p - 1;
+
+        /* Its heap's next sweep moves it to the global heap's. */
+        atomic_store_explicit(&l->heap, 0, memory_order_relaxed);
+        c->live += l->bytes;
+    } else {
+        set_shared(c, block_of(p), p, s.words);
+    }
+    for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
+        if (strong_word(&s, i) || weak_word(&s, i)) {
+            share_word(c, p[i]);
+        }
+    }
+}
+
+size_t gc_share(struct local_heap *h, value v, int *dx)
+{
+    struct collector c = {0};
+
+    c.heap = h;
+    share(&c, v);
+    while (c.depth > 0) {
+        v = c.stack[--c.depth];
+        /* Two objects may have referred to it. */
+        if (is_local(&c, v)) {
+            share(&c, v);
+        }
+    }
+    free(c.stack);
+    *dx = c.dx;
+    return c.live;
+}
+
+void gc_trace_dx(const struct thread *th, value_function keep, void *context)
+{
+    trace_dx(&th->dx, th->dxp, keep, context);
 }
 
 /* Word w of an image object in a card refers to the heap, and is strong
@@ -541,7 +680,7 @@ static int card_word(value *w, int strong, int dead)
         return 0;
     }
     if (strong && !gc.image_marks) {
-        mark(*w);
+        mark(&gc, *w);
     }
     return 1;
 }
@@ -573,7 +712,7 @@ static int scan_card(size_t card)
             struct shape s;
             size_t from = p < lo ? (size_t)(lo - p) : 1;
             size_t to, i;
-            int dead = gc.image_marks && !image_marked(p);
+            int dead = gc.image_marks && !image_marked(&gc, p);
             int obj_refs = 0;
 
             if (!object_shape_within(p, end, &s)) {
@@ -601,7 +740,7 @@ static int scan_card(size_t card)
                 }
             }
             if (obj_refs && !gc.image_marks) {
-                scan_special(p);
+                scan_special(&gc, p);
             }
             refs |= obj_refs;
             p += s.words;
@@ -614,7 +753,7 @@ static int scan_card(size_t card)
             value *cons = lo - (image_offset(lo) / WORD_BYTES & 1);
 
             if (heap_pointer(*lo)) {
-                refs |= card_word(lo, 1, gc.image_marks && !image_marked(cons));
+                refs |= card_word(lo, 1, gc.image_marks && !image_marked(&gc, cons));
             }
         }
     }
@@ -668,7 +807,7 @@ static void scan_block_cards(struct block *b)
         atomic_store_explicit(&b->cards[i], CARD_CLEAN, memory_order_relaxed);
         for (; bits; bits >>= 1, p++) {
             if (bits & 1) {
-                scan(tag_pointer(p, lowtag));
+                scan(&gc, tag_pointer(p, lowtag));
             }
         }
     }
@@ -682,30 +821,35 @@ static void clear_large_cards(struct large *l)
     }
 }
 
-/* As scan_block_cards, for an old large object: each of its cards is for
- * the words that it covers. */
+/* As scan_block_cards, for the old large objects of a list: each card of
+ * one is for the words that it covers. */
 static void scan_large_cards(struct large *l)
 {
-    const unsigned char *cards = (const unsigned char *)l - l->cards;
-    const unsigned char *at = cards, *end = (const unsigned char *)l;
-    value *p = (value *)(l + 1);
-    struct shape s;
+    for (; l; l = l->next) {
+        const unsigned char *cards = (const unsigned char *)l - l->cards;
+        const unsigned char *at = cards, *end = (const unsigned char *)l;
+        value *p = (value *)(l + 1);
+        struct shape s;
 
-    object_shape(p, &s);
-    scan_special(p);
-    for (; at < end && (at = memchr(at, CARD_DIRTY, (size_t)(end - at))) != 0; at++) {
-        size_t first = (size_t)(end - 1 - at) * 64, i;
-        size_t past = first + 64 < s.words ? first + 64 : s.words;
+        if (!l->mark || !atomic_load_explicit(&l->dirty, memory_order_relaxed)) {
+            continue;
+        }
+        object_shape(p, &s);
+        scan_special(&gc, p);
+        for (; at < end && (at = memchr(at, CARD_DIRTY, (size_t)(end - at))) != 0; at++) {
+            size_t first = (size_t)(end - 1 - at) * 64, i;
+            size_t past = first + 64 < s.words ? first + 64 : s.words;
 
-        /* Word 0 is the header. A string with a buffer has a strong word
-         * and no tail. */
-        for (i = first ? first : 1; i < past && (i < 32 || i < s.tail_end); i++) {
-            if (strong_word(&s, i)) {
-                mark(p[i]);
+            /* Word 0 is the header. A string with a buffer has a strong
+             * word and no tail. */
+            for (i = first ? first : 1; i < past && (i < 32 || i < s.tail_end); i++) {
+                if (strong_word(&s, i)) {
+                    mark(&gc, p[i]);
+                }
             }
         }
+        clear_large_cards(l);
     }
-    clear_large_cards(l);
 }
 
 /* A suspended fiber's stacks belong to its stack object, which is old if
@@ -721,17 +865,19 @@ static int fiber_changed(const struct fiber *f)
 }
 
 /* Trace from the old objects that the write barrier recorded. This comes
- * first in a minor collection, while only old objects are marked. */
+ * first in a minor collection, while only old objects are marked. A large
+ * object that a local heap shared is on the global list before those that
+ * are newer than it, so every one on a list is looked at. */
 static void scan_remembered(void)
 {
     struct chunk *c;
-    struct large *l;
+    struct local_heap *h;
     struct fiber *f;
     unsigned i;
 
     for (f = vm.fibers; f; f = f->next) {
-        if (fiber_changed(f) && gc_is_live(f->object)) {
-            trace_stack(obj(f->object), mark);
+        if (fiber_changed(f) && is_live(&gc, f->object)) {
+            trace_stack(obj(f->object), mark, &gc);
         }
     }
     for (c = vm.heap.chunks; c; c = c->next) {
@@ -741,10 +887,9 @@ static void scan_remembered(void)
             }
         }
     }
-    for (l = vm.heap.old_large; l; l = l->next) {
-        if (atomic_load_explicit(&l->dirty, memory_order_relaxed)) {
-            scan_large_cards(l);
-        }
+    scan_large_cards(vm.heap.global.large);
+    for (h = vm.heaps; h; h = h->next) {
+        scan_large_cards(h->space.large);
     }
 }
 
@@ -762,7 +907,7 @@ static int pair_survives(unsigned kind, int key, int val)
     }
 }
 
-int weak_trace(value *p, int (*live)(value), int (*keep)(value))
+int weak_trace(value *p, value_function live, value_function keep, void *context)
 {
     unsigned kind = weakness(p[0]);
     size_t n = header_length(p[0]);
@@ -772,11 +917,11 @@ int weak_trace(value *p, int (*live)(value), int (*keep)(value))
 
     for (i = 0; kind > MISER_WEAKNESS_ELEMENT && kind != MISER_WEAKNESS_KEY_AND_VALUE && i + 1 < n;
          i += 2) {
-        int key = live(e[i]);
-        int val = live(e[i + 1]);
+        int key = live(context, e[i]);
+        int val = live(context, e[i + 1]);
 
         if (key != val && pair_survives(kind, key, val)) {
-            again |= keep(key ? e[i + 1] : e[i]);
+            again |= keep(context, key ? e[i + 1] : e[i]);
         }
     }
     return again;
@@ -788,41 +933,41 @@ int weak_trace(value *p, int (*live)(value), int (*keep)(value))
  * that the phase takes time in proportion to the pairs and the objects
  * marked, even for a chain of pairs whose keys the values of others hold.
  * The weak vectors that the phase finds are added to it as it goes. */
-static size_t wait_bucket(const value *half)
+static size_t wait_bucket(const struct waiting *w, const value *half)
 {
     return (size_t)(((uint64_t)(uintptr_t)half >> 3) * UINT64_C(0x9E3779B97F4A7C15) >>
-                    (64 - waiting.bits));
+                    (64 - w->bits));
 }
 
-static int wait_rehash(unsigned bits)
+static int wait_rehash(struct waiting *w, unsigned bits)
 {
     size_t *buckets;
     size_t i;
 
     if (bits >= sizeof(size_t) * 8 || !(buckets = calloc((size_t)1 << bits, sizeof *buckets))) {
-        waiting.overflow = 1;
+        w->overflow = 1;
         return -1;
     }
-    free(waiting.buckets);
-    waiting.bits = bits;
-    waiting.buckets = buckets;
-    for (i = 0; i < waiting.count; i++) {
-        size_t b = wait_bucket(waiting.waiters[i].half);
+    free(w->buckets);
+    w->bits = bits;
+    w->buckets = buckets;
+    for (i = 0; i < w->count; i++) {
+        size_t b = wait_bucket(w, w->waiters[i].half);
 
-        waiting.waiters[i].next = waiting.buckets[b];
-        waiting.buckets[b] = i + 1;
+        w->waiters[i].next = w->buckets[b];
+        w->buckets[b] = i + 1;
     }
     return 0;
 }
 
 /* Make the pair whose half is the word other wait for the object that
  * the word half refers to. */
-static int wait_for(value half, const value *other)
+static int wait_for(struct waiting *w, value half, const value *other)
 {
     value *target;
     size_t b;
 
-    if (waiting.overflow) {
+    if (w->overflow) {
         return -1;
     }
     target = object_address(half);
@@ -835,51 +980,52 @@ static int wait_for(value half, const value *other)
         }
         target = object_address(slot->fiber->object);
     }
-    if (waiting.count == waiting.capacity) {
-        size_t n = waiting.capacity ? 2 * waiting.capacity : 256;
-        struct waiter *w = n > waiting.capacity ? realloc(waiting.waiters, n * sizeof *w) : 0;
+    if (w->count == w->capacity) {
+        size_t n = w->capacity ? 2 * w->capacity : 256;
+        struct waiter *p = n > w->capacity ? realloc(w->waiters, n * sizeof *p) : 0;
 
-        if (!w) {
-            waiting.overflow = 1;
+        if (!p) {
+            w->overflow = 1;
             return -1;
         }
-        waiting.waiters = w;
-        waiting.capacity = n;
+        w->waiters = p;
+        w->capacity = n;
     }
-    if ((!waiting.buckets || waiting.count >= (size_t)1 << (waiting.bits - 1)) &&
-        wait_rehash(waiting.buckets ? waiting.bits + 1 : 9) != 0) {
+    if ((!w->buckets || w->count >= (size_t)1 << (w->bits - 1)) &&
+        wait_rehash(w, w->buckets ? w->bits + 1 : 9) != 0) {
         return -1;
     }
-    b = wait_bucket(target);
-    waiting.waiters[waiting.count].half = target;
-    waiting.waiters[waiting.count].other = other;
-    waiting.waiters[waiting.count].next = waiting.buckets[b];
-    waiting.buckets[b] = ++waiting.count;
+    b = wait_bucket(w, target);
+    w->waiters[w->count].half = target;
+    w->waiters[w->count].other = other;
+    w->waiters[w->count].next = w->buckets[b];
+    w->buckets[b] = ++w->count;
     return 0;
 }
 
 /* Mark the other halves of the pairs that wait for the object at p. */
-static void wake(const value *p, int (*keep)(value))
+static void wake(const struct waiting *w, const value *p, value_function keep, void *context)
 {
     size_t i;
 
-    for (i = waiting.buckets[wait_bucket(p)]; i; i = waiting.waiters[i - 1].next) {
-        if (waiting.waiters[i - 1].half == p) {
-            keep(*waiting.waiters[i - 1].other);
+    for (i = w->buckets[wait_bucket(w, p)]; i; i = w->waiters[i - 1].next) {
+        if (w->waiters[i - 1].half == p) {
+            keep(context, *w->waiters[i - 1].other);
         }
     }
 }
 
-static void waiting_free(void)
+static void waiting_free(struct waiting *w)
 {
-    free(waiting.waiters);
-    free(waiting.buckets);
-    memset(&waiting, 0, sizeof waiting);
+    free(w->waiters);
+    free(w->buckets);
+    memset(w, 0, sizeof *w);
 }
 
 /* Mark the other half of each pair of the weak vector at p that is known
- * to survive, and make each pair that may yet survive waiting. */
-static int trace_pairs(const value *p, int (*live)(value), int (*keep)(value))
+ * to survive, and make each pair that may yet survive wait. */
+static int trace_pairs(struct waiting *w, const value *p, value_function live,
+                       value_function keep, void *context)
 {
     unsigned kind = weakness(p[0]);
     size_t n = header_length(p[0]);
@@ -888,16 +1034,16 @@ static int trace_pairs(const value *p, int (*live)(value), int (*keep)(value))
 
     for (i = 0; kind > MISER_WEAKNESS_ELEMENT && kind != MISER_WEAKNESS_KEY_AND_VALUE && i + 1 < n;
          i += 2) {
-        int key = live(e[i]);
-        int val = live(e[i + 1]);
+        int key = live(context, e[i]);
+        int val = live(context, e[i + 1]);
 
         if (key != val) {
             if (pair_survives(kind, key, val)) {
-                keep(key ? e[i + 1] : e[i]);
+                keep(context, key ? e[i + 1] : e[i]);
             }
         } else if (!key) {
-            if ((kind != MISER_WEAKNESS_VALUE && wait_for(e[i], &e[i + 1]) != 0) ||
-                (kind != MISER_WEAKNESS_KEY && wait_for(e[i + 1], &e[i]) != 0)) {
+            if ((kind != MISER_WEAKNESS_VALUE && wait_for(w, e[i], &e[i + 1]) != 0) ||
+                (kind != MISER_WEAKNESS_KEY && wait_for(w, e[i + 1], &e[i]) != 0)) {
                 return -1;
             }
         }
@@ -905,54 +1051,54 @@ static int trace_pairs(const value *p, int (*live)(value), int (*keep)(value))
     return 0;
 }
 
-static void process_ephemerons(void)
+static void process_ephemerons(struct collector *c)
 {
     value *done = 0;
     int overflow;
 
     for (;;) {
-        value *first = gc.weak_vectors, *p;
+        value *first = c->weak_vectors, *p;
 
         for (p = first; p != done; p = chained_next(p)) {
-            trace_pairs(p, gc_is_live, mark);
+            trace_pairs(&c->waiting, p, is_live, mark, c);
         }
         done = first;
-        while (gc.depth > 0) {
-            value v = gc.stack[--gc.depth];
+        while (c->depth > 0) {
+            value v = c->stack[--c->depth];
 
-            if (waiting.count) {
-                wake(object_address(v), mark);
+            if (c->waiting.count) {
+                wake(&c->waiting, object_address(v), mark, c);
             }
-            scan(v);
+            scan(c, v);
         }
-        if (gc.weak_vectors == done) {
+        if (c->weak_vectors == done) {
             break;
         }
     }
-    overflow = waiting.overflow;
-    waiting_free();
+    overflow = c->waiting.overflow;
+    waiting_free(&c->waiting);
     while (overflow) {
         value *p;
         int again = 0;
 
-        for (p = gc.weak_vectors; p; p = chained_next(p)) {
-            again |= weak_trace(p, gc_is_live, mark);
+        for (p = c->weak_vectors; p; p = chained_next(p)) {
+            again |= weak_trace(p, is_live, mark, c);
         }
-        drain();
+        drain(c);
         if (!again) {
             break;
         }
     }
 }
 
-int weak_clear(value *p, int (*live)(value))
+int weak_clear(value *p, value_function live, void *context)
 {
     unsigned kind;
     size_t n, i, dead = 0;
     value *e, count;
 
     if (header_widetag(p[0]) == MISER_WIDETAG_WEAK_POINTER) {
-        int died = !live(p[MISER_WEAK_POINTER_VALUE]);
+        int died = !live(context, p[MISER_WEAK_POINTER_VALUE]);
 
         if (died) {
             p[MISER_WEAK_POINTER_VALUE] = MISER_UNBOUND_MARKER;
@@ -965,13 +1111,13 @@ int weak_clear(value *p, int (*live)(value))
     e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
     count = p[MISER_WEAK_VECTOR_DEAD_COUNT];
     for (i = 0; kind == MISER_WEAKNESS_ELEMENT && i < n; i++) {
-        if (!live(e[i])) {
+        if (!live(context, e[i])) {
             e[i] = vm.nil;
             dead++;
         }
     }
     for (i = 0; kind > MISER_WEAKNESS_ELEMENT && i + 1 < n; i += 2) {
-        if (!pair_survives(kind, live(e[i]), live(e[i + 1]))) {
+        if (!pair_survives(kind, live(context, e[i]), live(context, e[i + 1]))) {
             e[i] = e[i + 1] = MISER_TOMBSTONE_MARKER;
             dead++;
         }
@@ -986,21 +1132,21 @@ int weak_clear(value *p, int (*live)(value))
 
 /* Phase 4: clear what died, and return 1 if a weak pointer's object
  * died. */
-static int clear_weak(void)
+static int clear_weak(struct collector *c)
 {
     value *lists[2];
     value *p, *next;
     int k, died = 0;
 
-    lists[0] = gc.weak_pointers;
-    lists[1] = gc.weak_vectors;
+    lists[0] = c->weak_pointers;
+    lists[1] = c->weak_vectors;
     for (k = 0; k < 2; k++) {
         for (p = lists[k]; p; p = next) {
             next = chained_next(p);
-            died |= weak_clear(p, gc_is_live);
+            died |= weak_clear(p, is_live, c);
         }
     }
-    gc.weak_pointers = gc.weak_vectors = 0;
+    c->weak_pointers = c->weak_vectors = 0;
     return died;
 }
 
@@ -1016,12 +1162,69 @@ static int finalizers_handled(void)
            p[1 + MISER_TRAP_FINALIZERS_PENDING] != vm.nil;
 }
 
+/* Clear the marks of the local objects of b, a local heap's block: those
+ * of its shared ones, if marked, say that they are old. */
+static void clear_local_marks(struct block *b)
+{
+    size_t i;
+
+    for (i = 0; i < GRANULES_PER_BLOCK / 64; i++) {
+        b->marks[i] = b->shared ? b->marks[i] & b->shared[i] : 0;
+    }
+}
+
+/* A major collection has marked the objects of b, a local heap's block.
+ * Forget the shared ones that died, and note the lines of the others
+ * again. */
+static void keep_shared(struct block *b)
+{
+    uint64_t any = 0;
+    size_t i, g;
+
+    for (i = 0; i < GRANULES_PER_BLOCK / 64; i++) {
+        uint64_t bits = b->shared[i] &= b->marks[i];
+
+        any |= bits;
+        for (g = i * 64; bits; bits >>= 1, g++) {
+            if (bits & 1) {
+                set_lines(b, g, b->kind == BLOCK_CONSES ? 2 : object_words((const value *)b + g),
+                          LINE_SHARED);
+            }
+        }
+    }
+    if (!any) {
+        block_unshare(b);
+    }
+}
+
+/* Whether b has shared objects, and a collection of its heap alone marked
+ * no local one in it. */
+static int only_shared(const struct block *b)
+{
+    size_t i;
+
+    for (i = 0; b->shared && i < GRANULES_PER_BLOCK / 64; i++) {
+        if (b->marks[i] & ~b->shared[i]) {
+            return 0;
+        }
+    }
+    return b->shared != 0;
+}
+
+static void clear_large_marks(struct large *l)
+{
+    for (; l; l = l->next) {
+        l->mark = 0;
+        clear_large_cards(l);
+    }
+}
+
 /* Before a major collection: nothing is marked, and so nothing is old,
  * and no store is on record. */
 static void clear_marks(void)
 {
     struct chunk *c;
-    struct large *l;
+    struct local_heap *h;
     unsigned i;
 
     for (c = vm.heap.chunks; c; c = c->next) {
@@ -1036,9 +1239,9 @@ static void clear_marks(void)
             }
         }
     }
-    for (l = vm.heap.large; l; l = l->next) {
-        l->mark = 0;
-        clear_large_cards(l);
+    clear_large_marks(vm.heap.global.large);
+    for (h = vm.heaps; h; h = h->next) {
+        clear_large_marks(h->space.large);
     }
 }
 
@@ -1107,12 +1310,22 @@ static void release_pages(struct block *b, size_t page, int trim, int poison)
     b->released = (unsigned char)(b->released | pages);
 }
 
-/* Free the unmarked large objects that are newer than old, which is 0 for
- * all of them, and return the bytes of the rest. Those are old now, with
- * no stores on record: the stores into a young one filled it. */
-static size_t sweep_large(const struct large *old)
+static unsigned count_free_lines(const struct block *b)
 {
-    struct large **link = &vm.heap.large;
+    unsigned j, n = 0;
+
+    for (j = FIRST_LINE; j < LINES_PER_BLOCK; j++) {
+        n += !b->lines[j];
+    }
+    return n;
+}
+
+/* Free the unmarked large objects of a list that are newer than old,
+ * which is 0 for all of them, and return the bytes of the rest. Those are
+ * old now, with no stores on record: the stores into a young one filled
+ * it. */
+static size_t sweep_large(struct large **link, const struct large *old)
+{
     size_t kept = 0;
 
     while (*link != old) {
@@ -1127,13 +1340,39 @@ static size_t sweep_large(const struct large *old)
             large_release(l);
         }
     }
-    vm.heap.old_large = vm.heap.large;
     return kept;
 }
 
+static void add_partial(struct space *space, struct block *b)
+{
+    b->next = space->partial[b->kind];
+    space->partial[b->kind] = b;
+}
+
+/* Move the large objects of h that have been shared to the list at to. */
+static void take_shared_large(struct local_heap *h, struct large **to)
+{
+    struct large **link = &h->space.large, *l;
+
+    while ((l = *link) != 0) {
+        if (atomic_load_explicit(&l->heap, memory_order_relaxed)) {
+            link = &l->next;
+        } else {
+            *link = l->next;
+            l->next = *to;
+            *to = l;
+        }
+    }
+}
+
+/* Debug modes and a trim see to the free lines of a block that stays. A
+ * local heap's blocks stay committed, so that its thread can take their
+ * lines, and others count its memory, without the world lock. */
 static void sweep(int trim)
 {
     struct chunk **link = &vm.heap.chunks;
+    struct local_heap *h;
+    struct thread *t;
     size_t page = os_page_size();
     size_t next_target = gc.live / 2 > GC_MIN_THRESHOLD ? gc.live / 2 : GC_MIN_THRESHOLD;
     size_t warm_limit = trim ? WARM_BLOCKS : next_target / BLOCK_BYTES;
@@ -1142,18 +1381,37 @@ static void sweep(int trim)
     if (warm_limit > MAX_WARM_BLOCKS) {
         warm_limit = MAX_WARM_BLOCKS;
     }
-    vm.heap.partial[BLOCK_OBJECTS] = vm.heap.partial[BLOCK_CONSES] = 0;
-    vm.heap.small_partial = vm.heap.recent = 0;
+    /* A block that is not free and holds nothing would be freed below. */
+    for (t = vm.threads; t; t = t->next) {
+        gc_release_stash(t);
+    }
+    vm.heap.global.partial[BLOCK_OBJECTS] = vm.heap.global.partial[BLOCK_CONSES] = 0;
+    vm.heap.global.small_partial = vm.heap.global.recent = 0;
+    for (h = vm.heaps; h; h = h->next) {
+        take_shared_large(h, &vm.heap.global.large);
+    }
+    sweep_large(&vm.heap.global.large, 0);
+    vm.heap.old_large = vm.heap.global.large;
+    for (h = vm.heaps; h; h = h->next) {
+        h->space.partial[BLOCK_OBJECTS] = h->space.partial[BLOCK_CONSES] = 0;
+        h->space.small_partial = h->space.recent = 0;
+        h->blocks = 0;
+        h->live = h->claimed = sweep_large(&h->space.large, 0);
+        atomic_store_explicit(&h->large_bytes, h->live, memory_order_relaxed);
+        h->total_allocated += h->space.allocated;
+        h->space.allocated = 0;
+        h->in_use = 0;
+    }
     while (*link) {
         struct chunk *c = *link;
         uint64_t all = c->nblocks == 64 ? ~(uint64_t)0 : ((uint64_t)1 << c->nblocks) - 1;
         uint64_t decommit = 0;
-        unsigned i, j;
+        unsigned i;
 
         for (i = 0; i < c->nblocks; i++) {
             struct block *b = chunk_block(c, i);
             uint64_t bit = (uint64_t)1 << i;
-            unsigned free_lines = 0;
+            unsigned free_lines;
 
             if (c->free & bit) {
                 if ((c->warm & bit) && page <= BLOCK_BYTES && vm.heap.warm_blocks > warm_limit) {
@@ -1163,19 +1421,26 @@ static void sweep(int trim)
                 }
                 continue;
             }
-            for (j = FIRST_LINE; j < LINES_PER_BLOCK; j++) {
-                free_lines += !b->lines[j];
+            if (b->shared) {
+                keep_shared(b);
             }
+            free_lines = count_free_lines(b);
             b->marked = (unsigned short)(LINES_PER_BLOCK - FIRST_LINE - free_lines);
             if (free_lines == LINES_PER_BLOCK - FIRST_LINE) {
                 decommit |= release_block(c, i, page, warm_limit, poison);
                 continue;
             }
+            h = atomic_load_explicit(&b->heap, memory_order_relaxed);
+            if (h) {
+                b->next_owned = h->blocks;
+                h->blocks = b;
+                h->claimed += BLOCK_BYTES;
+                h->live += (LINES_PER_BLOCK - FIRST_LINE - free_lines) * LINE_BYTES;
+            }
             if (free_lines) {
-                b->next = vm.heap.partial[b->kind];
-                vm.heap.partial[b->kind] = b;
+                add_partial(h ? &h->space : &vm.heap.global, b);
                 if (trim || poison) {
-                    release_pages(b, page, trim, poison);
+                    release_pages(b, page, trim && !h, poison);
                 }
             }
         }
@@ -1206,80 +1471,294 @@ static void sweep(int trim)
             link = &c->next;
         }
     }
-    sweep_large(0);
+}
+
+/* The blocks of a space that allocation has used since the last
+ * collection go back on its list of those with free lines, first, for
+ * allocation to use again. Return the bytes of the lines that the
+ * collection marked in them. */
+static size_t sweep_recent_blocks(struct space *space)
+{
+    struct block *b, *next;
+    size_t kept = 0;
+    int poison = vm.heap.stress || vm.heap.fixed_threshold;
+
+    for (b = space->recent; b; b = next) {
+        unsigned marked = LINES_PER_BLOCK - FIRST_LINE - count_free_lines(b);
+
+        next = b->next;
+        b->recent = 0;
+        kept += (size_t)(marked - b->marked) * LINE_BYTES;
+        b->marked = (unsigned short)marked;
+        if (marked < LINES_PER_BLOCK - FIRST_LINE) {
+            add_partial(space, b);
+            if (poison) {
+                release_pages(b, os_page_size(), 0, 1);
+            }
+        }
+    }
+    space->recent = 0;
+    return kept;
 }
 
 /* After a minor collection, only the blocks and large objects that
  * allocation has used since the last collection have anything to free.
- * The blocks go back on the lists of those with free lines, first, for
- * allocation to use again. Memory goes back to the system only after a
- * major collection. Return the bytes that allocation has lost: the lines
- * that the collection marked and the large objects that it kept. */
+ * Memory goes back to the system only after a major collection. Return
+ * the bytes that allocation in the global heap has lost: the lines that
+ * the collection marked and the large objects that it kept. What a local
+ * heap has shared stays until a major collection, whether it died or
+ * not. */
 static size_t sweep_recent(void)
 {
-    struct block *b, *next;
-    size_t page = os_page_size();
-    size_t kept = 0;
-    int poison = vm.heap.stress || vm.heap.fixed_threshold;
-    unsigned j;
+    struct local_heap *h;
+    size_t kept;
 
-    for (b = vm.heap.recent; b; b = next) {
-        unsigned marked = 0;
+    for (h = vm.heaps; h; h = h->next) {
+        take_shared_large(h, &vm.heap.global.large);
+    }
+    kept = sweep_recent_blocks(&vm.heap.global);
+    kept += sweep_large(&vm.heap.global.large, vm.heap.old_large);
+    vm.heap.old_large = vm.heap.global.large;
+    /* A local heap paces its own collections by what it has allocated,
+     * which this leaves as it is. */
+    for (h = vm.heaps; h; h = h->next) {
+        size_t large;
+
+        sweep_recent_blocks(&h->space);
+        large = sweep_large(&h->space.large, 0);
+        h->claimed -= atomic_load_explicit(&h->large_bytes, memory_order_relaxed) - large;
+        atomic_store_explicit(&h->large_bytes, large, memory_order_relaxed);
+    }
+    return kept;
+}
+
+static void trace_thread_roots(const struct thread *t, value_function keep, void *context)
+{
+    trace_range(t->regs.base, (size_t)(t->sp - t->regs.base), keep, context);
+    trace_range(t->binds.base, (size_t)(t->bsp - t->binds.base), keep, context);
+    trace_range(t->ctl.base, (size_t)(t->csp - t->ctl.base), keep, context);
+    trace_dx(&t->dx, t->dxp, keep, context);
+    keep(context, t->acc);
+    keep(context, atomic_load_explicit(&t->fn, memory_order_relaxed));
+    if (t->mv_count > 1) {
+        trace_range(t->mv_buf, t->mv_count - 1, keep, context);
+    }
+    trace_range(t->handles, t->nhandles, keep, context);
+    if (t->fiber) {
+        keep(context, t->fiber->object);
+    }
+    if (t->main_fiber && t->main_fiber != t->fiber) {
+        keep(context, t->main_fiber->object);
+    }
+    if (t->heap) {
+        keep(context, t->heap->object);
+    }
+    if (t->entered && t->entered_from) {
+        keep(context, t->entered_from->object);
+    }
+    if (vm.tls_count) {
+        trace_range(t->tls + 1, vm.tls_count, keep, context);
+    }
+}
+
+/* Trace the roots that do not belong to a thread. */
+static void trace_vm_roots(value_function keep, void *context)
+{
+    trace_range(vm.roots, MISER_ROOT_COUNT, keep, context);
+    keep(context, vm.safepoint);
+    trace_range(vm.callbacks, vm.callback_count, keep, context);
+}
+
+/* Give the blocks of the list, which next links, back to the system or
+ * to the warm ones. The caller holds the world lock. */
+static void release_blocks(struct block *b, int poison)
+{
+    struct block *next;
+
+    for (; b; b = next) {
+        struct chunk *c = b->chunk;
+        unsigned i = (unsigned)(((char *)b - c->base) / BLOCK_BYTES);
 
         next = b->next;
+        decommit_runs(c->base, BLOCK_BYTES,
+                      release_block(c, i, os_page_size(), MAX_WARM_BLOCKS, poison));
+    }
+}
+
+void gc_release_stash(struct thread *th)
+{
+    release_blocks(th->stash, 0);
+    th->stash = 0;
+    th->stashed = 0;
+}
+
+/* Keep b, an empty block of a local heap that th has collected, as a new
+ * block but for the pages it lacks. */
+static void stash_block(struct thread *th, struct block *b)
+{
+    struct chunk *c = b->chunk;
+    unsigned char released = b->released;
+
+    memset(b, 0, sizeof *b);
+    b->released = released;
+    b->chunk = c;
+    b->next = th->stash;
+    th->stash = b;
+    th->stashed++;
+}
+
+/* Sweep the blocks of the heap alone, which th collects. The empty ones
+ * are th's to keep, up to a point, for whichever of its heaps next needs
+ * one. Hand the blocks that have only shared objects left, and the large
+ * objects that are shared, to the global heap, whose collections are the
+ * ones to free them. */
+static void sweep_heap(struct thread *th, struct local_heap *h)
+{
+    struct space *space = &h->space;
+    struct block *b, *next, *empty = 0, *shared = 0;
+    struct large *large = 0, *l;
+    int poison = vm.heap.stress || vm.heap.fixed_threshold;
+    size_t bytes;
+
+    take_shared_large(h, &large);
+    bytes = sweep_large(&space->large, 0);
+    h->live = bytes;
+    h->claimed = bytes;
+    atomic_store_explicit(&h->large_bytes, bytes, memory_order_relaxed);
+    space->partial[BLOCK_OBJECTS] = space->partial[BLOCK_CONSES] = space->small_partial = 0;
+    space->recent = 0;
+    b = h->blocks;
+    h->blocks = 0;
+    for (; b; b = next) {
+        unsigned free_lines = count_free_lines(b);
+
+        next = b->next_owned;
         b->recent = 0;
-        for (j = FIRST_LINE; j < LINES_PER_BLOCK; j++) {
-            marked += b->lines[j] != 0;
+        b->marked = (unsigned short)(LINES_PER_BLOCK - FIRST_LINE - free_lines);
+        if (free_lines == LINES_PER_BLOCK - FIRST_LINE) {
+            if (th->stashed < STASH_BLOCKS) {
+                if (poison) {
+                    release_pages(b, os_page_size(), 0, poison);
+                }
+                stash_block(th, b);
+            } else {
+                b->next = empty;
+                empty = b;
+            }
+            continue;
         }
-        kept += (size_t)(marked - b->marked) * LINE_BYTES;
-        b->marked = (unsigned short)marked;
-        if (marked < LINES_PER_BLOCK - FIRST_LINE) {
-            b->next = vm.heap.partial[b->kind];
-            vm.heap.partial[b->kind] = b;
+        if (only_shared(b)) {
+            b->next = shared;
+            shared = b;
+            continue;
+        }
+        b->next_owned = h->blocks;
+        h->blocks = b;
+        h->claimed += BLOCK_BYTES;
+        h->live += (LINES_PER_BLOCK - FIRST_LINE - free_lines) * LINE_BYTES;
+        if (free_lines) {
+            add_partial(space, b);
             if (poison) {
-                release_pages(b, page, 0, 1);
+                release_pages(b, os_page_size(), 0, poison);
             }
         }
     }
-    vm.heap.recent = 0;
-    return kept + sweep_large(vm.heap.old_large);
-}
-
-static void trace_thread_roots(const struct thread *t, int (*keep)(value))
-{
-    trace_range(t->regs.base, (size_t)(t->sp - t->regs.base), keep);
-    trace_range(t->binds.base, (size_t)(t->bsp - t->binds.base), keep);
-    trace_range(t->ctl.base, (size_t)(t->csp - t->ctl.base), keep);
-    trace_dx(&t->dx, t->dxp, keep);
-    keep(t->acc);
-    keep(atomic_load_explicit(&t->fn, memory_order_relaxed));
-    if (t->mv_count > 1) {
-        trace_range(t->mv_buf, t->mv_count - 1, keep);
+    if (!empty && !shared && !large) {
+        return;
     }
-    trace_range(t->handles, t->nhandles, keep);
-    if (t->fiber) {
-        keep(t->fiber->object);
-    }
-    if (t->main_fiber && t->main_fiber != t->fiber) {
-        keep(t->main_fiber->object);
-    }
-    if (vm.tls_count) {
-        trace_range(t->tls + 1, vm.tls_count, keep);
-    }
-}
-
-static void trace_vm_roots(int (*keep)(value))
-{
-    const struct thread *t;
-
-    trace_range(vm.roots, MISER_ROOT_COUNT, keep);
-    keep(vm.safepoint);
-    trace_range(vm.callbacks, vm.callback_count, keep);
-    for (t = vm.threads; t; t = t->next) {
-        if (t->state != THREAD_EXITED) {
-            trace_thread_roots(t, keep);
+    world_lock();
+    release_blocks(empty, poison);
+    for (b = shared; b; b = next) {
+        next = b->next;
+        atomic_store_explicit(&b->heap, 0, memory_order_relaxed);
+        block_unshare(b);
+        if (count_free_lines(b)) {
+            add_partial(&vm.heap.global, b);
         }
     }
+    while ((l = large) != 0) {
+        large = l->next;
+        l->next = vm.heap.global.large;
+        vm.heap.global.large = l;
+    }
+    world_unlock();
+}
+
+int gc_collect_heap(struct thread *th, struct local_heap *h)
+{
+    struct collector c = {0};
+    struct block *b;
+    struct large *l;
+    int64_t start = os_real_time();
+    int referred;
+
+    c.heap = h;
+    for (b = h->blocks; b; b = b->next_owned) {
+        unsigned j;
+
+        clear_local_marks(b);
+        for (j = FIRST_LINE; j < LINES_PER_BLOCK; j++) {
+            if (b->lines[j] != LINE_SHARED) {
+                b->lines[j] = 0;
+            }
+        }
+    }
+    for (l = h->space.large; l; l = l->next) {
+        if (!spared_large(&c, l)) {
+            l->mark = 0;
+        }
+    }
+    if (th->heap == h) {
+        heap_reset_regions(th);
+    }
+    memset(&h->regions, 0, sizeof h->regions);
+    th->string_cache[0].string = th->string_cache[1].string = 0;
+#ifdef MISER_JIT
+    /* Native code may yet expose slots above sp, whose objects can die. */
+    jit_clear_stack(th, stack_high_water(&th->regs, th->fp, th->sp));
+#endif
+    if (atomic_load(&h->home)) {
+        trace_thread_roots(th, mark, &c);
+    }
+    referred = c.live != 0;
+    /* A thread that samples this one marks its request, then notes the
+     * function that runs, and has the world lock until it waits. If the
+     * request is marked, keep that function. If not, updating the word
+     * makes sure that it will note one that this collection keeps. */
+    if (atomic_fetch_or(&th->pending, 0) & PENDING_SAMPLE) {
+        world_lock();
+        mark(&c, th->sampled_fn);
+        world_unlock();
+    }
+    mark(&c, obj(h->object)[MISER_HEAP_DATA]);
+    drain(&c);
+    process_ephemerons(&c);
+    clear_weak(&c);
+    h->total_allocated += h->space.allocated;
+    h->space.allocated = 0;
+    h->in_use = 0;
+    sweep_heap(th, h);
+    /* What this kept may refer to young objects outside the heap, which
+     * it did not look at, and has no store on record. So it is young
+     * too: the next collection of everything traces it from the home's
+     * stack and from the HEAP object, the only things to refer to it. */
+    for (b = h->blocks; b; b = b->next_owned) {
+        clear_local_marks(b);
+    }
+    for (l = h->space.large; l; l = l->next) {
+        l->mark = 0;
+    }
+    if (h->object) {
+        remember(obj(h->object), &obj(h->object)[MISER_HEAP_DATA]);
+    }
+    free(c.stack);
+    h->collections++;
+    h->gc_time += os_real_time() - start;
+    if (vm.heap.verbose) {
+        fprintf(stderr, "; GC of a local heap: %.3f ms, %zu KB live\n",
+                (double)(os_real_time() - start) / 1000.0, c.live / 1024);
+    }
+    return referred;
 }
 
 /* Reclaim dead and unreachable parked fibers under stop-the-world, and trim
@@ -1310,6 +1789,7 @@ static void sweep_fibers(void)
             if (st == MISER_STACK_STATE_DEAD && live) {
                 word_store(&obj(f->object)[MISER_STACK_CONTEXT], 0);
             }
+            heap_context_ended(&f->context);
             if (st == MISER_STACK_STATE_SUSPENDED) {
                 context_free_locked(&f->context);
             } else {
@@ -1415,12 +1895,31 @@ static void verify_word(const value *p, size_t i, unsigned widetag)
     }
 }
 
-static int verify_stack_word(value v)
+static int verify_stack_word(void *context, value v)
 {
+    (void)context;
     if (young(v)) {
         vm_fatal("a suspended fiber's stack changed without the collector knowing");
     }
     return 0;
+}
+
+/* The same for the old large objects of a list. */
+static void verify_large(struct large *l)
+{
+    struct shape s;
+    size_t w;
+
+    for (; l; l = l->next) {
+        value *p = (value *)(l + 1);
+
+        object_shape(p, &s);
+        for (w = 1; l->mark && w < s.words && (w < 32 || w < s.tail_end); w++) {
+            if ((strong_word(&s, w) || weak_word(&s, w)) && !atomic_load(large_card(l, w))) {
+                verify_word(p, w, header_widetag(p[0]));
+            }
+        }
+    }
 }
 
 /* Stop the program if an old object refers to a young one and its card is
@@ -1428,7 +1927,7 @@ static int verify_stack_word(value v)
 static void verify_remembered(void)
 {
     struct chunk *c;
-    struct large *l;
+    struct local_heap *h;
     struct fiber *f;
     struct shape s;
     unsigned i;
@@ -1461,20 +1960,132 @@ static void verify_remembered(void)
             }
         }
     }
-    for (l = vm.heap.old_large; l; l = l->next) {
-        value *p = (value *)(l + 1);
-
-        object_shape(p, &s);
-        for (w = 1; w < s.words && (w < 32 || w < s.tail_end); w++) {
-            if ((strong_word(&s, w) || weak_word(&s, w)) && !atomic_load(large_card(l, w))) {
-                verify_word(p, w, header_widetag(p[0]));
-            }
-        }
+    verify_large(vm.heap.global.large);
+    for (h = vm.heaps; h; h = h->next) {
+        verify_large(h->space.large);
     }
     for (f = vm.fibers; f; f = f->next) {
         if (fiber_meta_state(atomic_load(&f->meta)) == MISER_STACK_STATE_SUSPENDED &&
             !fiber_changed(f) && gc_is_live(f->object)) {
-            trace_stack(obj(f->object), verify_stack_word);
+            trace_stack(obj(f->object), verify_stack_word, 0);
+        }
+    }
+}
+
+/* With MISER_GC_VERIFY, after marking in a collection of everything:
+ * check that nothing refers to a local object of a heap but the heap's
+ * other local objects, its HEAP object, and the stack that is its home. */
+struct referrer {
+    struct local_heap *heap;      /* the heap that it is a local object of, or 0 */
+    const value *stack;           /* or the base of the stack it is on */
+    const char *what;
+};
+
+static int check_reference(void *context, value v)
+{
+    const struct referrer *r = context;
+    const struct local_heap *h = value_heap(v);
+
+    if (h && h != r->heap && is_unshared(v) && !(r->stack && r->stack == atomic_load(&h->home))) {
+        fprintf(stderr, "miser: %s refers to a local object of a heap: tag %u, type %u\n",
+                r->what, (unsigned)(v & MISER_LOWTAG_MASK), is_cons(v) ? 0 : widetag_of(v));
+        vm_fatal("an object left a local heap without being shared");
+    }
+    return 0;
+}
+
+static void check_object(const value *p, struct local_heap *owner)
+{
+    struct referrer r = {owner, 0, "an object"};
+    struct shape s;
+    char what[48];
+    size_t i;
+
+    snprintf(what, sizeof what, "an object of type %u", header_widetag(p[0]));
+    r.what = what;
+    if (header_widetag(p[0]) == MISER_WIDETAG_HEAP) {
+        r.heap = heap_struct(tag_pointer(p, MISER_OBJECT_LOWTAG));
+    }
+    object_shape(p, &s);
+    for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
+        if (strong_word(&s, i) || weak_word(&s, i)) {
+            check_reference(&r, p[i]);
+        }
+    }
+}
+
+static void verify_heaps(void)
+{
+    struct referrer r = {0, 0, "a root"};
+    const struct image *im = &vm.image;
+    const value *p = (const value *)im->base, *end;
+    const struct chunk *c;
+    const struct thread *t;
+    const struct fiber *f;
+    const struct large *l;
+    const struct local_heap *h;
+    struct shape s;
+    unsigned i;
+    size_t g;
+
+    trace_vm_roots(check_reference, &r);
+    for (t = vm.threads; t; t = t->next) {
+        if (t->state != THREAD_EXITED) {
+            r.stack = t->regs.base;
+            r.what = "a thread's stack";
+            trace_thread_roots(t, check_reference, &r);
+        }
+    }
+    for (f = vm.fibers; f; f = f->next) {
+        if (gc_is_live(f->object)) {
+            r.stack = f->context.regs.base;
+            r.what = "a suspended stack";
+            trace_stack(obj(f->object), check_reference, &r);
+        }
+    }
+    if (im->span) {
+        for (end = (const value *)(im->base + im->objects_bytes); p < end; p += s.words) {
+            object_shape(p, &s);
+            if (!gc.image_marks || image_marked(&gc, p)) {
+                check_object(p, 0);
+            }
+        }
+        r = (struct referrer){0, 0, "a cons of the image"};
+        p = (const value *)(im->base + im->conses_offset);
+        for (end = p + im->conses_bytes / WORD_BYTES; p < end; p += 2) {
+            if (!gc.image_marks || image_marked(&gc, p)) {
+                trace_range(p, 2, check_reference, &r);
+            }
+        }
+    }
+    for (c = vm.heap.chunks; c; c = c->next) {
+        for (i = 0; i < c->nblocks; i++) {
+            struct block *b = chunk_block(c, i);
+
+            for (g = 0; !(c->free >> i & 1) && g < GRANULES_PER_BLOCK; g++) {
+                if (!(b->marks[g / 64] >> (g % 64) & 1)) {
+                    continue;
+                }
+                p = (const value *)b + g;
+                r = (struct referrer){block_shares(b, p) ? 0 : atomic_load(&b->heap), 0, "a cons"};
+                if (b->kind == BLOCK_CONSES) {
+                    trace_range(p, 2, check_reference, &r);
+                } else {
+                    check_object(p, r.heap);
+                }
+            }
+        }
+    }
+    for (l = vm.heap.global.large; l; l = l->next) {
+        if (l->mark) {
+            check_object((const value *)(l + 1), 0);
+        }
+    }
+    for (h = vm.heaps; h; h = h->next) {
+        for (l = h->space.large; l; l = l->next) {
+            if (l->mark) {
+                check_object((const value *)(l + 1), atomic_load(&l->heap));
+            }
         }
     }
 }
@@ -1556,8 +2167,9 @@ static void pace(int minor, size_t allocated, size_t kept, int64_t elapsed, int6
 static void collect(struct thread *th, int trim, int minor)
 {
     struct thread *t;
+    struct local_heap *h;
     int64_t start = os_real_time(), now;
-    size_t allocated = vm.heap.allocated;
+    size_t allocated = vm.heap.global.allocated + vm.heap.shared;
     size_t before = vm.heap.live + vm.heap.survived + allocated, after, kept = 0, i;
     int died;
 
@@ -1574,26 +2186,40 @@ static void collect(struct thread *th, int trim, int minor)
     for (t = vm.threads; t; t = t->next) {
         if (t->state != THREAD_EXITED) {
             heap_reset_regions(t);
+            memset(&t->global, 0, sizeof t->global);
             /* A string that dies could leave its address to another. */
             t->string_cache[0].string = t->string_cache[1].string = 0;
         }
     }
+    for (h = vm.heaps; h; h = h->next) {
+        memset(&h->regions, 0, sizeof h->regions);
+    }
     if (minor) {
         scan_remembered();
     }
-    trace_vm_roots(mark);
+    trace_vm_roots(mark, &gc);
+    for (t = vm.threads; t; t = t->next) {
+        if (t->state != THREAD_EXITED) {
+            trace_thread_roots(t, mark, &gc);
+        }
+    }
     if (!gc.image_marks) {
         scan_cards(minor);
     }
-    drain();
+    drain(&gc);
 
     /* An ephemeron can keep another weak entry's key alive. Finish
      * tracing all such chains before clearing any weak references. */
-    process_ephemerons();
-    if (minor && vm.heap.verify) {
-        verify_marked();
+    process_ephemerons(&gc);
+    if (vm.heap.verify) {
+        if (minor) {
+            verify_marked();
+        }
+        if (vm.heaps) {
+            verify_heaps();
+        }
     }
-    died = clear_weak();
+    died = clear_weak(&gc);
     after = minor ? vm.heap.live + vm.heap.survived + gc.live : gc.live;
 #ifdef MISER_JIT
     jit_sweep(0, after);
@@ -1604,6 +2230,7 @@ static void collect(struct thread *th, int trim, int minor)
     for (i = 0; i < vm.dx_arena.used; i++) {
         atomic_store_explicit(&vm.dx_arena.slots[i].written, 0, memory_order_relaxed);
     }
+    heaps_sweep();
     if (gc.image_marks) {
         scan_cards(0);
     }
@@ -1614,7 +2241,8 @@ static void collect(struct thread *th, int trim, int minor)
     }
 
     if (minor) {
-        kept = sweep_recent();
+        /* It frees no shared object, whose lines are their heap's. */
+        kept = sweep_recent() + vm.heap.shared;
         vm.heap.survived += gc.live;
         vm.heap.minor_collections++;
     } else {
@@ -1626,8 +2254,8 @@ static void collect(struct thread *th, int trim, int minor)
         vm.heap.survived = 0;
     }
     dx_arena_recycle();
-    vm.heap.total_allocated += vm.heap.allocated;
-    vm.heap.allocated = 0;
+    vm.heap.total_allocated += vm.heap.global.allocated;
+    vm.heap.global.allocated = vm.heap.shared = 0;
     vm.heap.collections++;
     if (gc.capacity > 4096) {
         free(gc.stack);
@@ -1662,7 +2290,7 @@ void gc_collect_due(struct thread *th)
     /* The debugging modes exercise both kinds whatever the heap does. */
     int major = vm.heap.stress || vm.heap.fixed_threshold
                     ? vm.heap.collections % DEBUG_MAJOR_PERIOD == DEBUG_MAJOR_PERIOD - 1
-                    : vm.heap.promoted + vm.heap.allocated >= vm.heap.growth;
+                    : vm.heap.promoted + vm.heap.global.allocated + vm.heap.shared >= vm.heap.growth;
 
     collect(th, 0, !major);
 }
@@ -1715,16 +2343,16 @@ int gc_weaken_from_roots(struct thread *th, value initial)
     gc.weakening = 1;
     for (i = 0; i < MISER_ROOT_COUNT; i++) {
         if (i != MISER_ROOT_INITIAL_FUNCTION) {
-            mark(vm.roots[i]);
+            mark(&gc, vm.roots[i]);
         }
     }
-    mark(initial);
-    drain();
-    process_ephemerons();
+    mark(&gc, initial);
+    drain(&gc);
+    process_ephemerons(&gc);
     gc.weakening = 0;
     for (p = gc.weak_vectors; p; p = next) {
         next = chained_next(p);
-        weak_clear(p, gc_is_live);
+        weak_clear(p, is_live, &gc);
     }
     for (p = gc.weak_pointers; p; p = next) {
         next = chained_next(p);
@@ -1766,6 +2394,7 @@ static struct {
     value *stack;
     size_t depth, capacity;
     struct ptr_list weak_pointers, weak_vectors;
+    struct waiting waiting;
     uint64_t live_block_object_bytes;
     uint64_t live_large_count, live_large_object_bytes, live_large_committed_bytes;
     uint64_t heap_count[MISER_WIDETAG_COUNT + 1];
@@ -1868,11 +2497,12 @@ static void census_push(value v)
     cs.stack[cs.depth++] = v;
 }
 
-static int census_is_live(value v)
+static int census_is_live(void *context, value v)
 {
     const value *p;
     size_t id, g;
 
+    (void)context;
     if (!is_pointer(v)) {
         return 1;
     }
@@ -1889,7 +2519,7 @@ static int census_is_live(value v)
         }
         if (slot->fiber) {
             return (uintptr_t)p < (uintptr_t)slot->fiber->context.dxp &&
-                   census_is_live(slot->fiber->object);
+                   census_is_live(context, slot->fiber->object);
         }
         return 0;
     }
@@ -1905,7 +2535,7 @@ static int census_is_live(value v)
     return (cs.block_marks[(id - 1) * (GRANULES_PER_BLOCK / 64) + g / 64] >> (g % 64) & 1) != 0;
 }
 
-static int census_mark(value v)
+static int census_mark(void *context, value v)
 {
     const value *p;
     const struct block *b;
@@ -1914,6 +2544,7 @@ static int census_mark(value v)
     size_t id, g, words, line, last;
     unsigned type;
 
+    (void)context;
     if (cs.oom || !is_pointer(v)) {
         return 0;
     }
@@ -1938,7 +2569,7 @@ static int census_mark(value v)
         const struct dx_slot *slot = dx_slot_of(p);
 
         if (slot->fiber && (uintptr_t)p < (uintptr_t)slot->fiber->context.dxp) {
-            return census_mark(slot->fiber->object);
+            return census_mark(context, slot->fiber->object);
         }
         return 0;
     }
@@ -1994,8 +2625,8 @@ static void census_scan(value v)
     size_t i;
 
     if (is_cons(v)) {
-        census_mark(p[1]);
-        census_mark(p[0]);
+        census_mark(0, p[1]);
+        census_mark(0, p[0]);
         return;
     }
     object_shape(p, &s);
@@ -2005,21 +2636,21 @@ static void census_scan(value v)
     } else if (w == MISER_WIDETAG_WEAK_VECTOR && weakness(p[0])) {
         ptr_list_push(&cs.weak_vectors, p);
     } else if (w == MISER_WIDETAG_STACK) {
-        trace_stack(p, census_mark);
+        trace_stack(p, census_mark, 0);
     }
     for (mask = s.tagged >> 1, i = 1; mask; i++, mask >>= 1) {
         if (mask & 1) {
-            census_mark(p[i]);
+            census_mark(0, p[i]);
         }
     }
     for (i = s.weak_end; i < s.tail_end; i++) {
-        census_mark(p[i]);
+        census_mark(0, p[i]);
     }
 }
 
 static void census_free(void)
 {
-    waiting_free();
+    waiting_free(&cs.waiting);
     free(cs.block_map.keys);
     free(cs.block_map.indices);
     free(cs.large_map.keys);
@@ -2036,11 +2667,14 @@ static void census_free(void)
 
 /* Mark in cs what the roots reach, the image included, where the heap has
  * used_blocks blocks in use and large_count large objects, numbered in the
- * order of their lists. Return 0, having freed cs, if memory runs out. */
+ * order of their lists, the global heap's first. Return 0, having freed
+ * cs, if memory runs out. */
 static int census_trace(size_t used_blocks, size_t large_count)
 {
+    const struct thread *t;
     const struct chunk *c;
     const struct large *l;
+    const struct local_heap *h;
     size_t image_words = vm.image.span / WORD_BYTES;
     size_t idx = 0, scanned_weak = 0, i;
 
@@ -2064,8 +2698,13 @@ static int census_trace(size_t used_blocks, size_t large_count)
     if (!cs.oom && large_count) {
         cs.large_marks = calloc(large_count, sizeof *cs.large_marks);
         cs.oom = !cs.large_marks;
-        for (idx = 0, l = vm.heap.large; l && !cs.oom; l = l->next) {
+        for (idx = 0, l = vm.heap.global.large; l && !cs.oom; l = l->next) {
             ptr_map_put(&cs.large_map, l, idx++, 3);
+        }
+        for (h = vm.heaps; h && !cs.oom; h = h->next) {
+            for (l = h->space.large; l; l = l->next) {
+                ptr_map_put(&cs.large_map, l, idx++, 3);
+            }
         }
     }
     if (!cs.oom && image_words) {
@@ -2073,7 +2712,12 @@ static int census_trace(size_t used_blocks, size_t large_count)
         cs.oom = !cs.image_marks;
     }
     if (!cs.oom) {
-        trace_vm_roots(census_mark);
+        trace_vm_roots(census_mark, 0);
+        for (t = vm.threads; t; t = t->next) {
+            if (t->state != THREAD_EXITED) {
+                trace_thread_roots(t, census_mark, 0);
+            }
+        }
     }
     while (cs.depth > 0 && !cs.oom) {
         census_scan(cs.stack[--cs.depth]);
@@ -2082,7 +2726,7 @@ static int census_trace(size_t used_blocks, size_t large_count)
         size_t upto = cs.weak_vectors.count;
 
         for (i = scanned_weak; i < upto && !cs.oom; i++) {
-            if (trace_pairs(cs.weak_vectors.items[i], census_is_live, census_mark) != 0) {
+            if (trace_pairs(&cs.waiting, cs.weak_vectors.items[i], census_is_live, census_mark, 0) != 0) {
                 cs.oom = 1;
             }
         }
@@ -2090,8 +2734,8 @@ static int census_trace(size_t used_blocks, size_t large_count)
         while (cs.depth > 0 && !cs.oom) {
             value v = cs.stack[--cs.depth];
 
-            if (waiting.count) {
-                wake(object_address(v), census_mark);
+            if (cs.waiting.count) {
+                wake(&cs.waiting, object_address(v), census_mark, 0);
             }
             census_scan(v);
         }
@@ -2103,6 +2747,24 @@ static int census_trace(size_t used_blocks, size_t large_count)
     return 1;
 }
 
+/* The number of the heap's large objects, in the order of census_trace. */
+static size_t count_large(void)
+{
+    const struct large *l;
+    const struct local_heap *h;
+    size_t n = 0;
+
+    for (l = vm.heap.global.large; l; l = l->next) {
+        n++;
+    }
+    for (h = vm.heaps; h; h = h->next) {
+        for (l = h->space.large; l; l = l->next) {
+            n++;
+        }
+    }
+    return n;
+}
+
 /* MISER_GC_VERIFY, once a minor collection has marked: stop the program
  * unless it marked every object in the heap that the roots reach, as a
  * trace of the whole heap finds them. */
@@ -2110,7 +2772,9 @@ static void verify_marked(void)
 {
     const struct chunk *c;
     const struct large *l;
-    size_t used_blocks = 0, large_count = 0, idx = 0, w;
+    const struct local_heap *h;
+    size_t used_blocks = 0, idx = 0, w;
+    int missed = 0;
     unsigned i;
 
     for (c = vm.heap.chunks; c; c = c->next) {
@@ -2118,10 +2782,7 @@ static void verify_marked(void)
             used_blocks += !(c->free >> i & 1);
         }
     }
-    for (l = vm.heap.large; l; l = l->next) {
-        large_count++;
-    }
-    if (!census_trace(used_blocks, large_count)) {
+    if (!census_trace(used_blocks, count_large())) {
         return;
     }
     for (c = vm.heap.chunks; c; c = c->next) {
@@ -2139,10 +2800,16 @@ static void verify_marked(void)
             idx++;
         }
     }
-    for (idx = 0, l = vm.heap.large; l; l = l->next, idx++) {
-        if (cs.large_marks[idx] && !l->mark) {
-            vm_fatal("a minor collection missed a young large object that the roots reach");
+    for (idx = 0, l = vm.heap.global.large; l; l = l->next, idx++) {
+        missed |= cs.large_marks[idx] && !l->mark;
+    }
+    for (h = vm.heaps; h; h = h->next) {
+        for (l = h->space.large; l; l = l->next, idx++) {
+            missed |= cs.large_marks[idx] && !l->mark;
         }
+    }
+    if (missed) {
+        vm_fatal("a minor collection missed a young large object that the roots reach");
     }
     census_free();
 }
@@ -2173,7 +2840,7 @@ static void run_census(size_t used_blocks, size_t large_count, uint64_t *out)
 
         if (target == MISER_UNBOUND_MARKER) {
             wp_broken++;
-        } else if (!census_is_live(target)) {
+        } else if (!census_is_live(0, target)) {
             wp_dead++;
         } else {
             wp_live++;
@@ -2186,12 +2853,12 @@ static void run_census(size_t used_blocks, size_t large_count, uint64_t *out)
         const value *e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
 
         for (j = 0; kind == MISER_WEAKNESS_ELEMENT && j < n; j++) {
-            wv_dead += !census_is_live(e[j]);
+            wv_dead += !census_is_live(0, e[j]);
         }
         for (j = 0; kind > MISER_WEAKNESS_ELEMENT && j + 1 < n; j += 2) {
             if (e[j] == MISER_TOMBSTONE_MARKER) {
                 wv_tombstones++;
-            } else if (!pair_survives(kind, census_is_live(e[j]), census_is_live(e[j + 1]))) {
+            } else if (!pair_survives(kind, census_is_live(0, e[j]), census_is_live(0, e[j + 1]))) {
                 wv_dead++;
             }
         }
@@ -2303,9 +2970,9 @@ void gc_room_statistics(struct thread *th, value detailed, uint64_t *out)
                                 add_stack(&f->context.dx, f->context.dxp, 0);
         }
     }
-    allocated = vm.heap.allocated > bump_bytes ? vm.heap.allocated - bump_bytes : 0;
-    headroom = vm.heap.stress || vm.heap.allocated >= vm.heap.threshold
-                   ? 0 : vm.heap.threshold - vm.heap.allocated;
+    allocated = vm.heap.global.allocated > bump_bytes ? vm.heap.global.allocated - bump_bytes : 0;
+    headroom = vm.heap.stress || vm.heap.global.allocated >= vm.heap.threshold
+                   ? 0 : vm.heap.threshold - vm.heap.global.allocated;
     out[0] = vm.heap.live + vm.heap.survived;
     out[1] = allocated;
     out[2] = vm.heap.threshold;
@@ -2328,6 +2995,7 @@ void gc_room_statistics(struct thread *th, value detailed, uint64_t *out)
         const struct chunk *c;
         const struct large *l;
         const struct block *b;
+        const struct local_heap *h;
         size_t i;
         unsigned k, p;
         uint64_t chunk_count = 0, chunks_reserved = 0;
@@ -2356,17 +3024,22 @@ void gc_room_statistics(struct thread *th, value detailed, uint64_t *out)
                 }
             }
         }
-        for (l = vm.heap.large; l; l = l->next) {
-            large_count++;
-            large_committed += l->bytes;
-        }
-        for (k = 0; k < 2; k++) {
-            for (b = vm.heap.partial[k]; b; b = b->next) {
-                count_holes(b, FIRST_LINE, &single_holes, &multi_holes, &multi_lines);
+        for (h = 0;;) {
+            const struct space *space = h ? &h->space : &vm.heap.global;
+
+            for (l = space->large; l; l = l->next) {
+                large_count++;
+                large_committed += l->bytes;
             }
-        }
-        for (b = vm.heap.small_partial; b; b = b->next) {
-            count_holes(b, FIRST_LINE, &single_holes, &multi_holes, &multi_lines);
+            for (k = 0; k < 3; k++) {
+                for (b = k < 2 ? space->partial[k] : space->small_partial; b; b = b->next) {
+                    count_holes(b, FIRST_LINE, &single_holes, &multi_holes, &multi_lines);
+                }
+            }
+            h = h ? h->next : vm.heaps;
+            if (!h) {
+                break;
+            }
         }
         for (i = 0; i < vm.image.cards_count; i++) {
             dirty_cards += atomic_load_explicit(&vm.image.cards[i], memory_order_relaxed) != 0;

@@ -208,6 +208,137 @@ use again. The heap therefore grows by the lines that a minor collection
 keeps, not by the bytes that it marks, and that is what counts toward
 the next major collection.
 
+## Local heaps
+
+A fiber that serves one request rarely shares what it allocates.
+Collecting its garbage shouldn't stop every thread, nor trace a cache
+that the request only reads. A [local heap](../src/vm/heap.c) has blocks
+of its own, so ownership is a property of an address: a block, or the
+header of a large object, names its heap. Nothing moves and no object
+grows a word. Switching heaps swaps the allocation regions of the thread,
+so the native code that bumps a pointer is the same for both.
+
+Collecting a heap alone is sound if its roots are known. They are one
+stack's if no other stack and no object outside the heap refers into it.
+The first stack to use a heap becomes its *home*, and no other stack can
+enter the heap until that one has ended, or a collection finds that it
+refers to nothing in it.
+
+The write barrier sees to the objects. A program cannot be kept from
+putting a local object in a table that outlives the request, and refusing
+the store would turn every library with a cache into an error. The
+barrier *shares* the object instead, as in Domani et al., "Thread-local
+heaps for Java" (ISMM 2002). It marks the object, and every local object
+that it refers to, in a bitmap that a block gets when its first object is
+shared. A shared object stays where it is and is global in all but its
+address. Collections of its heap take it to be live and do not trace it,
+since it refers only to shared and global objects, and a major
+collection frees it. Marking needs no synchronization: until the store
+is made, only the home stack can reach the objects.
+
+Handing a value to another stack shares it in the same way: the values of
+a fiber switch, the function of a new fiber or thread, a foreign callback.
+An object made while one heap is current from another's local objects,
+such as a cons that `mapcar` makes in the global heap, has no store to
+check, so making it shares them first. Boxed numbers have no identity to
+preserve, and the barrier copies them to the global heap.
+
+Most stores in a heap are into its own objects. A stack that is home to
+one heap and allocates in it refers to no other heap's local objects, so
+whatever it stores in a local object stays in the heap, and the barrier
+need only look at the object stored into. Native code asks one shared
+routine whether that object's block is the heap's and has shared nothing,
+and calls into the VM for the rest.
+
+Objects with dynamic extent are part of their stack, as its registers
+are: storing a local object in one shares nothing, and a collection of
+the heap takes what they refer to as roots. They have no bitmap, so when
+a store or a hand-off lets anything outside the stack refer to one, the
+barrier shares what every such object of the stack refers to, and from
+then on what is stored in those.
+
+A shared object pins the lines it occupies until a major collection
+finds it dead. When a collection of the heap finds a block with nothing
+but shared objects left, it hands the block to the global heap, and when
+the heap ends, so do all its blocks that have any. A heap that shares
+most of what it allocates is worse off than the global heap, so what is
+known to outlive the heap is better allocated outside it to begin with.
+
+A marked object is old, and a minor collection trusts that a store is on
+record for every young object that an old one refers to. A collection of
+one heap marks without looking outside the heap, so what it keeps cannot
+count as old. It clears those marks again when it is done, and the next
+minor collection traces the objects from their stack. Shared objects
+keep their marks, since a collection of the heap never traces them. The
+byte of a line tells a shared object from a marked one, and the heap's
+own collections leave the lines of shared objects alone, so another
+thread that stores into a shared object can tell that it is old while
+the heap is being collected around it.
+
+So a heap has one generation, and each collection of it traces all that
+is live in it. A heap allocates at least as much as that before its next
+collection, which keeps the tracing in proportion to the allocation, but
+a heap with much long-lived data pays for all of it each time. Such data
+is better made outside the heap.
+
+A heap keeps no blocks in reserve. The blocks that a collection of it
+empties go to the thread that collected it, up to a megabyte, and from
+there to whichever of the thread's heaps next needs one. A thousand
+fibers that wait hold what is live in their heaps and nothing else, and
+taking a block takes no lock, so a heap can be made, filled, and released
+for each request without contending with other threads.
+
+A function of a heap gets native code once it is shared. A collection of
+the heap frees local objects while other threads run, and only a stopped
+world can discard native code, so code for a local function could outlive
+it. A shared function is freed by a major collection, like any other.
+
+Messages between heaps are copies, so that a request and its reply share
+nothing. Each heap that is sent to has a *mailbox*: a second heap that no
+stack is home to, whose only root is the list of its messages. The sender
+copies a message into the mailbox and the receiver copies it out into its
+own heap, each holding the mailbox for as long as its copy takes. Neither
+allocates in the other's heap, and a sender never waits for the
+receiver's collection. Copying once would take a heap for each message
+that the receiver takes over whole, which costs a block per message; a
+small message is copied twice in less time. A sender collects the mailbox
+when it is due, and so does the receiver when it takes the last of many
+messages. The mailbox has the limit of its heap, so the messages that
+wait take no more memory than the heap may, and the sender of one too
+many is told. If another thread ends a heap that the sender's stack still
+refers to, the objects that the copy had yet to reach are global from
+then on, and the message would hold some of them beside their copies: the
+sender makes it again. The copier is in the VM and copies data by its
+layout. It shares what has an identity or a state of its own, such as a
+function or a weak object. Where the layout does not tell, as for an
+instance of a class or a hash table, Lisp code first makes a copy in the
+sender's heap that the VM can then treat as data.
+
+A program that never makes a local heap pays almost nothing. The
+[JIT](../src/vm/jit.c) emits the barrier only once the first heap exists,
+after discarding older code, and even then a thread skips it while its
+stack has used no heap. Where the runtime chooses a heap, as below, it
+first reads a flag that the first heap sets: switching heaps around each
+growth of a string stream took a program without heaps 16% more
+instructions to write its strings.
+
+The runtime's own structures need little care. A cache entry or a record
+that the runtime makes while a local heap is current is shared when it is
+stored, like any other object. The runtime chooses the heap itself in two
+cases ([`with-global-heap`](../src/kernel/heaps.lisp), `with-heap-of`).
+One is where it allocates as much as a structure is large: the vectors of
+a hash table, an adjustable array, or a string builder that grows, and
+the lists of finalizers and timeouts when they are rebuilt. Shared, they
+would pin most of a request's heap. The other is where what it makes
+belongs to every thread and is made under a global lock, or holds a
+resource of the operating system: interned symbols, streams on
+descriptors, and the records of fibers and threads. Definitions are not
+among these. The lock that serializes them also covers the first call of
+a generic function on a new class, and allocating outside the heap there
+would share the caller's arguments. `load` in a local heap shares the
+definitions, a small part of what it allocates, and the rest is collected
+with the heap.
+
 ## Building the first world
 
 The [host Lisp](../src/bootstrap/host.lisp), SBCL or Clozure CL, loads

@@ -82,6 +82,14 @@ The exit status is 0 if every test passes and 1 otherwise."))
   (declare (ignore item))
   (or test 'eql))
 
+(defpackage #:miser-internal/kernel/heaps
+  (:use)
+  (:export #:with-heap-of))
+
+;; The host has one heap.
+(defmacro miser-internal/kernel/heaps:with-heap-of ((object) &body body)
+  `(progn ,object ,@body))
+
 (defpackage #:miser-internal/kernel/strings
   (:use)
   (:export #:make-builder #:builder-add-bytes #:builder-string))

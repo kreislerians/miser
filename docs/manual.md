@@ -593,7 +593,7 @@ for deviations from the standard and known issues.
 | `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |
 | `MISER-GRAY` | ASDF system `miser-gray` | User-defined streams |
 | `MISER-THREAD` | ASDF system `miser-thread` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
-| `MISER-FIBER` | ASDF system `miser-fiber` | Cooperatively scheduled stacks that a thread switches between. Loads `miser-thread` |
+| `MISER-FIBER` | ASDF system `miser-fiber` | Cooperatively scheduled stacks that a thread switches between, and [local heaps](#local-heaps). Loads `miser-thread` |
 | `MISER-CONCURRENCY` | ASDF system `miser-concurrency` | Concurrent data structures built on `MISER-THREAD`, including thread-safe FIFO mailboxes |
 | `MISER-SOCKET` | ASDF system `miser-socket` | [Sockets](#sockets), IPv4 and IPv6 addresses, DNS, TCP, UDP, and readiness polling |
 | `MISER-TERM` | ASDF system `miser-term` | [Terminal](#terminal) raw mode, dimensions, timed raw input with resize notification, and Unicode display widths |
@@ -781,6 +781,134 @@ shared protocols before starting threads or lock around updates.
   `miser-ext:with-locked-hash-table` across several operations.
 - `:weakness` selects weak keys, values, or both. With `:key-and-value`
   both must stay live to retain the entry. With `:key-or-value` either suffices.
+
+### Local heaps
+
+A server that answers each request on a [fiber](#extensions) makes
+objects that no other request will ever see. A local heap keeps them
+apart: it is collected without stopping other threads or tracing the
+rest of the program's data, and it is freed as a whole when the request ends.
+
+`with-heap` makes everything that its body allocates, whether by itself
+or in the functions that it calls, local to a heap. `without-heap` goes
+back to the global heap for what is meant to outlive it:
+
+```lisp
+(require "miser-fiber")
+
+(defvar *totals* '())
+
+(let ((heap (miser-fiber:make-heap :name "request" :hard-limit 10000000)))
+  (unwind-protect
+       (miser-fiber:with-heap (heap)
+         (let ((counts (word-counts "a rose is a rose")))   ; a local hash table
+           ;; (push counts *totals*) would share the whole table.
+           (miser-fiber:without-heap
+             (push (list "a" (gethash "a" counts)) *totals*))))
+    (miser-fiber:release-heap heap)))
+
+*totals*  ; => (("a" 2))
+```
+
+`make-fiber` and `with-fiber` accept `:heap t` to run a fiber in a new
+heap that is released with it, or a heap to use:
+
+```lisp
+(miser-fiber:with-fiber-thread ()
+  (miser-fiber:with-fiber (fiber (lambda ()
+                                   (loop :for i :from 1
+                                         :do (miser-fiber:yield-fiber (list i (* i i)))))
+                                 :heap t)
+    (miser-fiber:resume-fiber fiber)
+    (miser-fiber:resume-fiber fiber)))  ; => (2 4), which the fiber shared
+```
+
+**Sharing.** A local object may refer to any object. Before anything
+else can refer to it, it is *shared*, together with every local object
+that it refers to. That happens when it is stored in a global or shared
+object, in an object of another heap, or as the global value of a
+variable; when it is passed to another fiber or thread, as a value, a
+function, or an argument; and when an object is made from it while
+another heap is current, as `mapcar` does inside `without-heap`. Storing
+it in an object with dynamic extent shares nothing until something else
+can refer to that object. Nothing is copied: the object keeps its
+identity, and a later change to it is seen wherever it is used. Numbers are the exception, and are copied to
+the global heap. `globalize` shares an object explicitly, and
+`object-heap` returns the heap that an object is local to, or `nil` once
+it is shared.
+
+A shared object stays valid for as long as anything refers to it, also
+after its heap is released. It occupies memory of its heap until a major
+collection finds it dead, and the heap cannot reuse that memory
+meanwhile. `heap-share-count` and `heap-bytes-shared` tell how often and
+how much a heap has shared. A heap that shares most of what it allocates
+gains nothing over the global heap, so make what is meant to last inside
+`without-heap`. A hash table, an adjustable vector, or a string stream
+grows in the heap that it belongs to, whichever heap is current, so only
+what is stored in a global one is shared.
+
+**Collection.** The local objects of a heap are collected when it has
+allocated its `:gc-threshold` (by default 1 MB; 0 means never) and at
+least as much as its last collection found live, and by `heap-gc`. If the
+memory that the heap holds passes its `:hard-limit`, allocation signals
+`local-heap-exhausted-error`, a `storage-condition`, in the code that
+asked for the memory. Cleanup forms can allocate while they unwind. A
+handler that runs in the heap can allocate once what filled it is garbage.
+Other heaps are unaffected.
+
+A collection leaves a heap with the memory of its live objects and no
+more; the rest goes to the heap that the thread runs next, or back to
+the system. Between collections a heap holds its garbage too, up to its
+threshold, so a fiber that is about to wait for long does well to call
+`heap-gc` first.
+Another thread can read a heap's statistics and set its threshold and
+limit at any time, without stopping the thread that uses it; each number
+is then a reading of its own moment.
+
+**Release.** `release-heap` frees the heap's memory at once. It is always
+safe: shared objects, and local ones that a stack still refers to, become
+global instead.
+
+**Messages.** `send-message` copies an object for another heap, from any
+thread, and `receive-message` returns the oldest message to the current
+heap, as objects that are local to it. Until then the copy waits in the
+heap's mailbox, which is memory of its own: sending allocates nothing in
+the receiver's heap and shares nothing of the sender's.
+`heap-mailbox-count` returns how many messages wait. They can take as
+much memory as the receiver's `:hard-limit` allows the heap itself: a
+message that would take the mailbox past it is not sent, and
+`send-message` signals `local-heap-exhausted-error`, which names the
+receiver's heap. If the limit leaves no room in the heap for a message,
+`receive-message` signals that error and the message stays in the
+mailbox.
+
+A message is copied twice, into the mailbox and out of it. Global and
+shared objects are not copied, so share a large object first, with
+`globalize` or `make-shared-binary`, to pass it by reference. Objects
+that have an identity or a state of their own, such as functions,
+streams, locks, and weak hash tables, are not copied either but shared.
+An uninterned symbol is copied with its name alone. `copy-for-transfer`
+makes such a copy in the current heap.
+
+One stack at a time can use a heap; for another, `with-heap` signals
+`heap-in-use-error`. A stack uses a heap until it leaves `with-heap`, also
+inside `without-heap` and while its fiber is suspended, and `release-heap`
+signals the same error for a heap that a form will return to. A stack
+that has left `with-heap` may still refer to objects that are local to
+the heap. Other stacks cannot enter the heap until that stack has ended,
+or until `heap-gc`, called from it, finds no such reference. Some objects
+are never local: heaps, fibers, threads, processes, symbols interned in
+packages, classes and generic functions, and streams to files, processes,
+and sockets. What `defun`, `compile`, and `load` define in a heap is
+shared; the memory that making it takes stays local. A function that is
+still local, such as one that `compile` returns, is interpreted until it
+is shared: native code is only made for what outlives the heap's own
+collections.
+
+A fiber reads the special bindings of the thread's main stack, so a
+switch from a main stack that is inside `with-heap` shares what those
+bindings refer to. Run a loop that schedules fibers outside `with-heap`,
+and give the fibers the heaps.
 
 ### Sockets
 
@@ -1103,7 +1231,8 @@ Additionally, world files are identical in JIT and no-JIT builds.
 ### Garbage collection
 
 Miser uses a precise, nonmoving, generational mark-region collector. All
-Lisp threads pause during collection.
+Lisp threads pause during collection, except that of a
+[local heap](#local-heaps).
 
 - **Frequency.** Allocation triggers collection. Miser adjusts the
   allocation threshold based on the size of the live heap and the time

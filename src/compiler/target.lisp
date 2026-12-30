@@ -11,6 +11,7 @@
    #:+short-store-base+
    #:wide-form
    #:*switch-failures*
+   #:*heap-failures*
    #:operand-size
    #:operand-signed-p
    #:jump-operand-p
@@ -214,6 +215,10 @@ register, constant, or jump operands are wider, as (opcode . wide-form).")
 (defglobal *switch-failures* '#.(mapcar 'first layout:*switch-failures*)
   "Why SWITCH-STACK makes no switch. It then returns -1 minus the position of
 the reason.")
+
+(defglobal *heap-failures* '#.(mapcar 'first layout:*heap-failures*)
+  "Why a primitive cannot use a local heap. It then returns -1 minus the
+position of the reason.")
 
 (defglobal *object-slots*
   '#.(mapcar (lambda (entry)

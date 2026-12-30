@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/arrays/make
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/arrays/storage)
+  (:import-from #:miser-internal/kernel/heaps #:with-heap-of)
   (:documentation
    "Making and changing arrays (CLHS 15): MAKE-ARRAY, VECTOR, ADJUST-ARRAY,
 VECTOR-PUSH, VECTOR-PUSH-EXTEND, and VECTOR-POP."))
@@ -177,16 +178,20 @@ fill pointer, T meaning the new total size."
       (error "~S has no fill pointer to adjust." array))
     (when (and displaced-to (adjustable-array-p array) (%displaced-through-p displaced-to array))
       (error "~S cannot be displaced to itself." array))
-    (let ((new (%make-array dimensions code initial-element initial-element-p
-                            initial-contents initial-contents-p (adjustable-array-p array)
-                            (or fill-pointer old-fill-pointer) displaced-to
-                            displaced-index-offset displaced-index-offset-p)))
-      (unless (or initial-contents-p displaced-to)
-        (%copy-elements array new))
+    (flet ((adjusted ()
+             (let ((new (%make-array dimensions code initial-element initial-element-p
+                                     initial-contents initial-contents-p (adjustable-array-p array)
+                                     (or fill-pointer old-fill-pointer) displaced-to
+                                     displaced-index-offset displaced-index-offset-p)))
+               (unless (or initial-contents-p displaced-to)
+                 (%copy-elements array new))
+               new)))
       (cond ((adjustable-array-p array)
-             (set-header array (header-data new) (header-fill-pointer new)
-                         (header-displacement new) dimensions))
-            (t new)))))
+             (with-heap-of (array)
+               (let ((new (adjusted)))
+                 (set-header array (header-data new) (header-fill-pointer new)
+                             (header-displacement new) dimensions))))
+            (t (adjusted))))))
 
 (defun vector-push (new-element vector)
   "Store NEW-ELEMENT in VECTOR at its fill pointer and advance the fill pointer,

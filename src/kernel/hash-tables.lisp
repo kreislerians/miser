@@ -15,6 +15,7 @@
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
   (:import-from #:miser-internal/kernel/locks
                 #:make-lock #:lock-owner #:lock-payload #:grab-lock #:release-lock #:call-with-lock)
+  (:import-from #:miser-internal/kernel/heaps #:with-global-heap #:with-heap-of)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string #:non-simple-string-p)
   (:import-from #:miser-ext
                 #:defglobal
@@ -28,6 +29,7 @@
    #:refresh-relocation-epoch
    #:run-pending-finalizers
    #:call-saving
+   #:%drop-index
    #:call-deferring-finalizers
    #:raw-weak-vector-ref
    #:make-ephemeron
@@ -197,7 +199,8 @@ hash table operation defers them, or :PENDING if finalizers became due then.")
 (defun finalize (object function &key dont-save)
   "Arrange for FUNCTION, of no arguments, to be called after OBJECT dies, and
 return OBJECT. FUNCTION must not refer to OBJECT, or OBJECT never dies. If
-DONT-SAVE, the finalizer is dropped when a world is saved."
+DONT-SAVE, the finalizer is dropped when a world is saved. An OBJECT or
+FUNCTION that is local to a heap is shared."
   (let ((entry (list* (make-weak-pointer object) function dont-save)))
     (loop
       (let ((old *finalizers*))
@@ -206,71 +209,73 @@ DONT-SAVE, the finalizer is dropped when a world is saved."
 
 (defun cancel-finalization (object)
   "Remove the finalizers of OBJECT, and return OBJECT."
-  (loop
-    (let* ((old (published *finalizers*))
-           (new (list-remove-if (lambda (entry) (eq (weak-pointer-value (car entry)) object))
-                                old)))
-      (when (eq (%primitive 'cas-symbol-value '*finalizers* old new) old)
-        (return object)))))
+  (with-global-heap
+    (loop
+      (let* ((old (published *finalizers*))
+             (new (list-remove-if (lambda (entry) (eq (weak-pointer-value (car entry)) object))
+                                  old)))
+        (when (eq (%primitive 'cas-symbol-value '*finalizers* old new) old)
+          (return object))))))
 
 (defun run-pending-finalizers ()
   "Call the finalizers of the objects that have died, each once, warning of the
 errors they signal, and return NIL. Within a finalizer, return at once; the
 finalizers of the objects that die meanwhile are called after it."
-  (cond (*running-finalizers*
-         (when (eq *running-finalizers* ':deferred)
-           (setq *running-finalizers* ':pending))
-         nil)
-        (t (let ((*running-finalizers* t)
-                 (due '())
-                 (fresh '()))
-             (unwind-protect
-                  (loop
+  (with-global-heap
+    (cond (*running-finalizers*
+           (when (eq *running-finalizers* ':deferred)
+             (setq *running-finalizers* ':pending))
+           nil)
+          (t (let ((*running-finalizers* t)
+                   (due '())
+                   (fresh '()))
+               (unwind-protect
                     (loop
-                      (let ((old (published *due-finalizers*)))
-                        (unless old
-                          (return))
-                        (when (eq (%primitive 'cas-symbol-value '*due-finalizers* old '()) old)
-                          (setq due old)
-                          (return))))
-                    (loop
-                      (let* ((old (published *finalizers*))
-                             (batch '())
-                             (new (list-remove-if
-                                   (lambda (entry)
-                                     (unless (nth-value 1 (weak-pointer-value (car entry)))
-                                       (push entry batch)
-                                       t))
-                                   old)))
-                        (when (null batch)
-                          (return))
-                        (when (eq (%primitive 'cas-symbol-value '*finalizers* old new) old)
-                          (setq fresh batch)
-                          (return))))
-                    (when fresh
-                      (setq due (cond ((null due) fresh)
-                                      (t (append due fresh)))
-                            fresh '()))
-                    (unless due
-                      (return nil))
-                    (loop
+                      (loop
+                        (let ((old (published *due-finalizers*)))
+                          (unless old
+                            (return))
+                          (when (eq (%primitive 'cas-symbol-value '*due-finalizers* old '()) old)
+                            (setq due old)
+                            (return))))
+                      (loop
+                        (let* ((old (published *finalizers*))
+                               (batch '())
+                               (new (list-remove-if
+                                     (lambda (entry)
+                                       (unless (nth-value 1 (weak-pointer-value (car entry)))
+                                         (push entry batch)
+                                         t))
+                                     old)))
+                          (when (null batch)
+                            (return))
+                          (when (eq (%primitive 'cas-symbol-value '*finalizers* old new) old)
+                            (setq fresh batch)
+                            (return))))
+                      (when fresh
+                        (setq due (cond ((null due) fresh)
+                                        (t (append due fresh)))
+                              fresh '()))
                       (unless due
-                        (return))
-                      (let ((function (car (cdr (pop due)))))
-                        (handler-case (funcall function)
-                          (error (condition)
-                            (warn "The finalizer ~S signaled an error: ~A"
-                                  function condition))))))
-               (when (or due fresh)
-                 (let ((rest (cond ((null fresh) due)
-                                   ((null due) fresh)
-                                   (t (append due fresh)))))
-                   (loop
-                     (let ((old *due-finalizers*))
-                       (when (eq (%primitive 'cas-symbol-value '*due-finalizers* old
-                                             (append rest old))
-                                 old)
-                         (return)))))))))))
+                        (return nil))
+                      (loop
+                        (unless due
+                          (return))
+                        (let ((function (car (cdr (pop due)))))
+                          (handler-case (funcall function)
+                            (error (condition)
+                              (warn "The finalizer ~S signaled an error: ~A"
+                                    function condition))))))
+                 (when (or due fresh)
+                   (let ((rest (cond ((null fresh) due)
+                                     ((null due) fresh)
+                                     (t (append due fresh)))))
+                     (loop
+                       (let ((old *due-finalizers*))
+                         (when (eq (%primitive 'cas-symbol-value '*due-finalizers* old
+                                               (append rest old))
+                                   old)
+                           (return))))))))))))
 
 (defun gc (&key full)
   "Collect garbage, including the image if FULL, then run the finalizers of the
@@ -649,50 +654,51 @@ overlap in long clusters that linear probing walks entry by entry."
 limit is live, with its entries in order, and return its vector of pairs. TABLE
 keeps its old vectors until the new ones are complete, and retries if a
 finalizer or hash function mutates TABLE meanwhile."
-  (loop
-    (let* ((gen (%slot table generation))
-           (old (%slot table vector))
-           (old-size (%slot table size))
-           (size (cond ((and grow-p (> (* 2 (%slot table count)) (%limit old-size)))
-                        (* 2 old-size))
-                       (t old-size)))
-           (offset (%slot table offset))
-           (kind (%weakness-kind (%slot table weakness)))
-           (vector (cond (kind (%primitive 'make-weak-vector (* 2 (%limit size)) kind))
-                         (t (%allocate-vector ':simple-vector (* 2 (%limit size))))))
-           (index (cond ((<= size 256) (%allocate-vector ':u8-vector size))
-                        ((<= size 65536) (%allocate-vector ':u16-vector size))
-                        (t (%allocate-vector ':u32-vector size))))
-           (aborted nil)
-           (fill 0))
-      (when old
-        (dotimes (i (%slot table fill))
-          (unless (eql (%slot table generation) gen)
-            (setq aborted t)
-            (return))
-          (let ((key (%object-ref-x old (+ offset (* 2 i))))
-                (value (%object-ref-x old (+ offset (* 2 i) 1))))
-            (unless (or (%unboundp key) (%tombstone-p key) (%tombstone-p value))
-              (let ((hash (%hash table key)))
-                (unless (eql (%slot table generation) gen)
-                  (setq aborted t)
-                  (return))
-                (%object-set-x vector (+ offset (* 2 fill)) key)
-                (%object-set-x vector (+ offset (* 2 fill) 1) value)
-                (setq fill (+ fill 1))
-                (%set-aref1 index (%empty-slot index (- size 1) hash) fill))))))
-      (when (and (not aborted) (eql (%slot table generation) gen))
-        (let ((dropped (eql (%slot table epoch) -1)))
-          (%set-slot table vector vector)
-          (%set-slot table index index)
-          (%set-slot table size size)
-          (%set-slot table fill fill)
-          (%set-slot table count fill)
-          (%set-slot table epoch (%epoch))
-          (%bump-generation table)
-          (when dropped
-            (%register-address-table table))
-          (return (%slot table vector)))))))
+  (with-heap-of (table)
+    (loop
+      (let* ((gen (%slot table generation))
+             (old (%slot table vector))
+             (old-size (%slot table size))
+             (size (cond ((and grow-p (> (* 2 (%slot table count)) (%limit old-size)))
+                          (* 2 old-size))
+                         (t old-size)))
+             (offset (%slot table offset))
+             (kind (%weakness-kind (%slot table weakness)))
+             (vector (cond (kind (%primitive 'make-weak-vector (* 2 (%limit size)) kind))
+                           (t (%allocate-vector ':simple-vector (* 2 (%limit size))))))
+             (index (cond ((<= size 256) (%allocate-vector ':u8-vector size))
+                          ((<= size 65536) (%allocate-vector ':u16-vector size))
+                          (t (%allocate-vector ':u32-vector size))))
+             (aborted nil)
+             (fill 0))
+        (when old
+          (dotimes (i (%slot table fill))
+            (unless (eql (%slot table generation) gen)
+              (setq aborted t)
+              (return))
+            (let ((key (%object-ref-x old (+ offset (* 2 i))))
+                  (value (%object-ref-x old (+ offset (* 2 i) 1))))
+              (unless (or (%unboundp key) (%tombstone-p key) (%tombstone-p value))
+                (let ((hash (%hash table key)))
+                  (unless (eql (%slot table generation) gen)
+                    (setq aborted t)
+                    (return))
+                  (%object-set-x vector (+ offset (* 2 fill)) key)
+                  (%object-set-x vector (+ offset (* 2 fill) 1) value)
+                  (setq fill (+ fill 1))
+                  (%set-aref1 index (%empty-slot index (- size 1) hash) fill))))))
+        (when (and (not aborted) (eql (%slot table generation) gen))
+          (let ((dropped (eql (%slot table epoch) -1)))
+            (%set-slot table vector vector)
+            (%set-slot table index index)
+            (%set-slot table size size)
+            (%set-slot table fill fill)
+            (%set-slot table count fill)
+            (%set-slot table epoch (%epoch))
+            (%bump-generation table)
+            (when dropped
+              (%register-address-table table))
+            (return (%slot table vector))))))))
 
 (defun make-hash-table (&key (test 'eql) (size 16) (rehash-size 2.0 rehash-size-p)
                              (rehash-threshold 0.75 rehash-threshold-p)
@@ -1245,14 +1251,26 @@ changes it meanwhile."
               *address-table-limit* (max 64 (* 2 count)))))))
 
 (defun %register-address-table (table)
-  "Add TABLE, which has just hashed a key by address, to *ADDRESS-TABLES*."
-  (let ((pointer (make-weak-pointer table)))
-    (loop
-      (let ((old *address-tables*))
-        (when (eq (%primitive 'cas-symbol-value '*address-tables* old (cons pointer old)) old)
-          (return)))))
-  (when (> (setq *address-table-count* (+ *address-table-count* 1)) *address-table-limit*)
-    (%prune-address-tables)))
+  "Add TABLE, which has just hashed a key by address, to *ADDRESS-TABLES*. A
+table that is local to a heap is left out, since the list would share it. In a
+saved world it finds by the relocation epoch that its index is out of date."
+  (unless (%primitive 'object-heap table)
+    (with-global-heap
+      (let ((pointer (make-weak-pointer table)))
+        (loop
+          (let ((old *address-tables*))
+            (when (eq (%primitive 'cas-symbol-value '*address-tables* old (cons pointer old)) old)
+              (return)))))
+      (when (> (setq *address-table-count* (+ *address-table-count* 1)) *address-table-limit*)
+        (%prune-address-tables)))))
+
+(defun %drop-index (table)
+  "If TABLE has hashed a key by address, make it rebuild its index on its next
+use. Its keys are then at other addresses: in a saved world, or because TABLE
+is a copy that the VM is to copy word for word."
+  (when (%slot table address-p)
+    (%set-slot table index nil)
+    (%set-slot table epoch -1)))
 
 (defun call-saving (function)
   "Collect garbage, running the finalizers of dead objects, and call FUNCTION,
@@ -1265,8 +1283,7 @@ that are saved."
   (dolist (pointer *address-tables*)
     (let ((table (weak-pointer-value pointer)))
       (when table
-        (%set-slot table index nil)
-        (%set-slot table epoch -1))))
+        (%drop-index table))))
   (setq *address-tables* '()
         *address-table-count* 0)
   (let ((all (%object-ref '*finalizers* ':symbol ':value))

@@ -643,6 +643,7 @@ void unbind_to(struct thread *th, value *to)
 void thread_reset(struct thread *th)
 {
     unbind_to(th, th->binds.base);
+    heap_reset(th);
 #ifdef MISER_JIT
     jit_forget_returns(th);
     th->jit_inhibited = 0;
@@ -1256,7 +1257,9 @@ int make_safepoint(struct thread *th)
     if (have) {
         return 0;
     }
+    heap_enter(th);
     made = make_safepoint_template(th);
+    heap_leave(th);
     if (!made) {
         return -1;
     }
@@ -1387,6 +1390,24 @@ static inline int hot_callee(struct thread *th, const unsigned char *pc, int rec
     do {                                                                  \
         th->trap_args[1] = (a1);                                          \
         TRAP1(number, a0);                                                \
+    } while (0)
+
+/* Before storing acc in the object, or, if special, as the current value
+ * of the symbol that the object is. */
+#define CHECK_STORE(object, special)                                      \
+    do {                                                                  \
+        if (th->guard && is_pointer(acc)) {                               \
+            SAVE();                                                       \
+            acc = th->acc = heap_admit_pointer(th, object, acc, special); \
+        }                                                                 \
+    } while (0)
+
+/* Before allocating an object made from the n values at v and from acc. */
+#define BEGIN_OBJECT(v, n)                                                \
+    do {                                                                  \
+        if (th->guard & GUARD_OBJECTS) {                                  \
+            heap_share_parts(th, v, n, acc);                              \
+        }                                                                 \
     } while (0)
 
 #define TYPE_ERROR(datum, class) TRAP2(MISER_TRAP_TYPE_ERROR, datum, make_fixnum(class))
@@ -1695,17 +1716,6 @@ value *structure_slots(value v, value name, size_t need)
     return obj(v) + MISER_STRUCTURE_INSTANCE_FIXED_WORDS;
 }
 
-static inline int store_structure_slot(value object, value name, size_t index, value x)
-{
-    value *slots = structure_slots(object, name, index + 1);
-
-    if (!slots) {
-        return 0;
-    }
-    store(obj(object), (size_t)(slots - obj(object)) + index, x);
-    return 1;
-}
-
 #ifdef MISER_JIT
 /* A miss must precede any store. Leave traps, assigning a TLS index and
  * growing a stack or allocation region to the interpreter at this PC. */
@@ -1848,6 +1858,9 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
             return 0;
         }
         if (*pc == MISER_OP_OBJECT_SET || *pc == MISER_OP_OBJECT_SET_X) {
+            if (th->guard && is_pointer(acc) && heap_refuses(th, object, acc, 0)) {
+                return 0;
+            }
             store(obj(object), (size_t)fixnum_value(raw), acc);
         } else {
             v = word_load_acquire(&obj(object)[fixnum_value(raw)]);
@@ -1868,7 +1881,8 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         break;
     case MISER_OP_MV_LIST:
         /* With room for the whole list, make_cons cannot collect. */
-        if (th->conses.limit - th->conses.ptr < (size_t)th->mv_count * 2 * WORD_BYTES) {
+        if ((th->guard & GUARD_OBJECTS) ||
+            th->conses.limit - th->conses.ptr < (size_t)th->mv_count * 2 * WORD_BYTES) {
             return 0;
         }
         th->acc = acc;
@@ -2135,13 +2149,16 @@ static int run(struct thread *th, value fn)
             }
             continue;
         case MISER_OP_STA_SPECIAL:
-            set_special(th, k[pc[0]], acc);
+            f = k[pc[0]];
             pc += 1;
+        sta_special:
+            CHECK_STORE(f, 1);
+            set_special(th, f, acc);
             continue;
         case MISER_OP_STA_SPECIAL_W:
-            set_special(th, k[U16(0)], acc);
+            f = k[U16(0)];
             pc += 2;
-            continue;
+            goto sta_special;
         case MISER_OP_LDA_GLOBAL_W:
             f = k[U16(0)];
             pc += 2;
@@ -2156,13 +2173,16 @@ static int run(struct thread *th, value fn)
             }
             continue;
         case MISER_OP_STA_GLOBAL:
-            store(obj(k[pc[0]]), MISER_SYMBOL_VALUE, acc);
+            f = k[pc[0]];
             pc += 1;
+        sta_global:
+            CHECK_STORE(f, 0);
+            store(obj(f), MISER_SYMBOL_VALUE, acc);
             continue;
         case MISER_OP_STA_GLOBAL_W:
-            store(obj(k[U16(0)]), MISER_SYMBOL_VALUE, acc);
+            f = k[U16(0)];
             pc += 2;
-            continue;
+            goto sta_global;
         case MISER_OP_LDA_FUNCTION_W:
             f = k[U16(0)];
             pc += 2;
@@ -2192,6 +2212,7 @@ static int run(struct thread *th, value fn)
                                      make_header(MISER_WIDETAG_VALUE_CELL, 0, 0));
                 }
                 if (!p) {
+                    BEGIN_OBJECT(0, 0);
                     p = alloc_raw(th, MISER_VALUE_CELL_FIXED_WORDS,
                                   make_header(MISER_WIDETAG_VALUE_CELL, 0, 0));
                     if (!p) {
@@ -2217,6 +2238,7 @@ static int run(struct thread *th, value fn)
             if (!is_type(f, MISER_WIDETAG_VALUE_CELL)) {
                 TYPE_ERROR(f, MISER_CLASS_VALUE_CELL);
             }
+            CHECK_STORE(f, 0);
             store(obj(f), MISER_VALUE_CELL_VALUE, acc);
             continue;
         case MISER_OP_LDA_W:
@@ -2494,6 +2516,8 @@ static int run(struct thread *th, value fn)
                     p = dx_alloc_raw(th, words, make_header(MISER_WIDETAG_CLOSURE, 0, count));
                 }
                 if (!p) {
+                    acc = proto;
+                    BEGIN_OBJECT(fp + first, count);
                     p = alloc_raw(th, words, make_header(MISER_WIDETAG_CLOSURE, 0, count));
                     if (!p) {
                         count = words * WORD_BYTES;
@@ -2738,20 +2762,23 @@ static int run(struct thread *th, value fn)
             FOLLOW(STLD4, stld4);
             continue;
         case MISER_OP_CONS: {
-            value *cell = try_alloc_cons(th);
+            value *cell;
 
             f = fp[pc[0]];
             pc += 1;
-            if (!cell) {
+            cell = th->guard & GUARD_OBJECTS ? 0 : try_alloc_cons(th);
+            if (cell) {
+                acc = init_cons(cell, f, acc);
+            } else {
                 /* SAVE roots both operands in the frame and acc. */
                 SAVE();
-                cell = alloc_cons_slow(th);
-                if (!cell) {
+                f = make_cons(th, f, acc);
+                if (!f) {
                     count = 2 * WORD_BYTES;
                     goto exhausted;
                 }
+                acc = f;
             }
-            acc = init_cons(cell, f, acc);
             RESUME_NATIVE();
             continue;
         }
@@ -2789,6 +2816,7 @@ static int run(struct thread *th, value fn)
             if (!is_cons(f)) {
                 TYPE_ERROR(f, MISER_CLASS_CONS);
             }
+            CHECK_STORE(f, 0);
             store_cons(&obj(f)[pc[-2] == MISER_OP_SET_CDR], acc);
             continue;
         case MISER_OP_EQ:
@@ -3057,6 +3085,7 @@ static int run(struct thread *th, value fn)
             a = fp[pc[1]];
             pc += 2;
             CHECK_INDEX(f, a, MISER_WIDETAG_SIMPLE_VECTOR, MISER_CLASS_SIMPLE_VECTOR);
+            CHECK_STORE(f, 0);
             store(obj(f), 1 + (size_t)(a >> MISER_FIXNUM_TAG_BITS), acc);
             continue;
         case MISER_OP_SCHAR:
@@ -3105,6 +3134,7 @@ static int run(struct thread *th, value fn)
                 FOLLOW(JUMP_IF_NIL, conditional_jump);
                 goto store_result;
             }
+            CHECK_STORE(a, 0);
             store(obj(a), slot, acc);
             continue;
         case MISER_OP_OBJECT_REF_X:
@@ -3122,6 +3152,7 @@ static int run(struct thread *th, value fn)
             if (!is_fixnum(b) || !object_word(a, fixnum_value(b))) {
                 INDEX_ERROR(a, b, object_limit(a));
             }
+            CHECK_STORE(a, 0);
             store(obj(a), (size_t)fixnum_value(b), acc);
             continue;
         case MISER_OP_HEADER_INFO:
@@ -3316,7 +3347,7 @@ static int run(struct thread *th, value fn)
             f = fp[pc[0]];
             a = fp[pc[1]];
             pc += 2;
-            if (store_element(f, a, acc, 0)) {
+            if (!(th->guard && is_pointer(acc)) && store_element(f, a, acc, 0)) {
                 continue;
             }
             SAVE();
@@ -3355,11 +3386,16 @@ static int run(struct thread *th, value fn)
             b = k[pc[1]];
             count = pc[2];
             pc += 3;
-        struct_set:
-            if (!store_structure_slot(a, b, count, acc)) {
+        struct_set: {
+            value *slots = structure_slots(a, b, count + 1);
+
+            if (!slots) {
                 TRAP2(MISER_TRAP_STRUCTURE_TYPE_ERROR, a, b);
             }
+            CHECK_STORE(a, 0);
+            store(obj(a), (size_t)(slots - obj(a)) + count, acc);
             continue;
+        }
         case MISER_OP_STRUCT_TYPEP:
             acc = structure_slots(acc, k[pc[0]], 0) ? t : nil;
             pc += 1;
@@ -3383,6 +3419,7 @@ static int run(struct thread *th, value fn)
                 acc = word_load(&obj(a)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count]);
                 continue;
             }
+            CHECK_STORE(a, 0);
             store(obj(a), MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count, acc);
             continue;
         case MISER_OP_STLD4:
@@ -3663,8 +3700,13 @@ static int run(struct thread *th, value fn)
         th->cleanup_depth++;
         SAVE();
         handle_push(th, nil);
-        b = values_to_list(th, &th->handles[th->nhandles - 1]) == 0
-                ? alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3) : 0;
+        b = 0;
+        th->unwinding = 1;
+        if (values_to_list(th, &th->handles[th->nhandles - 1]) == 0) {
+            BEGIN_OBJECT(&th->handles[th->nhandles - 1], 1);
+            b = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3);
+        }
+        th->unwinding = 0;
         if (!b) {
             vm_fatal("heap exhausted during a nonlocal exit");
         }

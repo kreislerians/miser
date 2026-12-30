@@ -83,6 +83,22 @@ struct region {
     unsigned line;    /* the next line of block to look at for a hole */
 };
 
+struct regions {
+    struct region small, medium, conses;
+};
+
+/* The local heaps whose local objects a stack may refer to: those it is
+ * home to, linked by next_at_home. And those that its forms have entered
+ * and not left, linked by next_held. The objects on its dynamic-extent
+ * stack are part of the stack and may refer to those local objects too.
+ * Something outside the stack may refer to the ones below dx_seen, so a
+ * store into one of those shares what it stores. */
+struct heap_scope {
+    struct local_heap *home;
+    struct local_heap *held;
+    const value *dx_seen;
+};
+
 #define THREAD_HANDLES 1024
 
 #ifdef MISER_JIT
@@ -173,6 +189,7 @@ struct thread {
      * the code that called the foreign function now calling back. */
     size_t exit_floor;
     unsigned callbacks;     /* foreign functions now calling back */
+    unsigned guard;         /* GUARD_ bits: what this stack must check */
     int64_t foreign_errno;  /* errno / GetLastError saved across foreign calls */
     struct stack regs, binds, ctl, dx;
     unsigned nhandles;
@@ -242,7 +259,34 @@ struct thread {
     int raw_hold;
     unsigned hold_lifted;
     size_t stack_bytes;
+    /* Local heaps: the one the active stack allocates in, or 0; the
+     * regions of the global heap meanwhile; and what CONTEXT describes. */
+    struct local_heap *heap;
+    struct regions global;
+    struct heap_scope heaps;
+    struct local_heap *entered_from;    /* where heap_leave goes back to */
+    int entered;                   /* from heap_enter until heap_leave */
+    int unwinding;                 /* heap limits do not hold: nothing can signal */
+    /* Empty blocks that collections of its local heaps left, linked by
+     * next, for the heap that next needs one. No heap owns them, so a
+     * heap that is idle holds no more than its objects take. */
+    struct block *stash;
+    unsigned stashed;
+    /* Bytes of local heaps that only a global collection frees now, which
+     * the thread has yet to count towards one. */
+    size_t uncounted;
 };
+
+/* The most blocks that a thread keeps so: as many as a local heap with the
+ * default threshold fills between collections. */
+#define STASH_BLOCKS 32
+
+/* The active stack may hold local objects of a heap. Its stores must then
+ * share those that would become reachable from elsewhere, and so must its
+ * new objects, unless GUARD_OBJECTS is clear: the stack then allocates in
+ * the only heap it is home to, where they can refer to any of them. */
+#define GUARD_STORES 1u
+#define GUARD_OBJECTS 2u
 
 static inline int interrupts_deferred(const struct thread *th)
 {
@@ -269,6 +313,8 @@ struct context {
     unsigned hold_lifted;
     unsigned nread_deadlines;
     struct read_deadline *read_deadlines; /* NULL unless nread_deadlines > 0 */
+    struct local_heap *heap;              /* as in struct thread */
+    struct heap_scope heaps;
 };
 
 /* Owning thread id (bits 8..39), active-on-call-chain flag (bit 7), and
@@ -316,9 +362,24 @@ struct block {
     unsigned char released;       /* pages decommitted since last used */
     unsigned char recent;         /* allocated from since the last collection */
     unsigned short marked;        /* lines that were marked when a collection last swept it */
-    unsigned char lines[LINES_PER_BLOCK];        /* line marks */
+    unsigned char lines[LINES_PER_BLOCK];        /* a LINE_ state each */
     uint64_t marks[GRANULES_PER_BLOCK / 64];     /* a mark bit per word */
+    struct chunk *chunk;
+    _Atomic(struct local_heap *) heap;  /* the local heap that owns it, or 0 */
+    struct block *next_owned;     /* in that heap's list of its blocks */
+    /* A bit per word, set for the shared objects of a local heap's block,
+     * or 0 if it has none. Only the thread that runs the heap's home, or
+     * one that has stopped the world, looks at it. */
+    uint64_t *shared;
 };
+
+/* What keeps a line from being free: a shared object, which collections
+ * of its heap alone leave be, or else an object that a collection marked.
+ * A thread that stores into a shared object reads the state of its first
+ * line, so only one that has stopped the world changes a line that is
+ * LINE_SHARED. */
+#define LINE_MARKED 1
+#define LINE_SHARED 2
 
 _Static_assert(BLOCK_BYTES / 4096 <= 8 * sizeof(((struct block *)0)->released),
                "released page mask fits");
@@ -345,11 +406,12 @@ struct chunk {
  * first of them last, so that a store finds its card without reading
  * the prefix. */
 struct large {
-    struct large *next;
+    _Alignas(WORD_BYTES) struct large *next;
     size_t bytes;                 /* the whole reservation */
     size_t cards;                 /* the bytes of it before this prefix */
     unsigned char mark;
     atomic_uchar dirty;           /* whether any card is */
+    _Atomic(struct local_heap *) heap;  /* the local heap that owns it, or 0 */
 };
 
 _Static_assert(sizeof(struct large) % WORD_BYTES == 0, "large objects start on a word boundary");
@@ -359,15 +421,67 @@ static inline atomic_uchar *large_card(struct large *l, size_t word)
     return (atomic_uchar *)l - 1 - word / (MISER_CARD_BYTES / WORD_BYTES);
 }
 
-struct heap {
-    struct chunk *chunks;
+/* The memory that the global heap or a local heap allocates from. */
+struct space {
     struct block *partial[2];     /* blocks with free lines, by kind */
     struct block *small_partial;  /* partial object blocks skipped for medium holes */
     struct block *recent;         /* blocks allocated from since the last collection */
     struct large *large;          /* the newest first */
-    struct large *old_large;      /* the newest that a collection has seen */
     size_t allocated;             /* bytes handed out since the last collection */
-    uint64_t total_allocated;     /* bytes handed out before it */
+};
+
+/* A heap whose local objects only one stack, its home, may refer to, so
+ * that they can be collected without stopping other threads, and freed
+ * together when the stack has ended.
+ *
+ * An object in one of its blocks is local until something else could
+ * reach it: a store puts it in an object that is not local to the heap,
+ * or it is handed to another stack. The write barrier then shares it and
+ * every local object it refers to, in place. A shared object belongs to
+ * the global heap in all but its address: only a global collection frees
+ * it, and it never refers to a local object.
+ *
+ * A stack holds a heap from when one of its forms enters it until the
+ * form is left, and for as long as a primitive needs it, and is its home
+ * from then until the stack ends or a collection finds that it refers to
+ * none of the heap's local objects. No other stack can enter the heap
+ * meanwhile. Only the thread that runs the home touches the heap's
+ * blocks, other than one that has stopped the world. The world lock
+ * guards the list of heaps. */
+struct local_heap {
+    struct space space;
+    struct regions regions;       /* when no stack is allocating in it */
+    struct block *blocks;         /* linked by next_owned */
+    /* Any thread may read these, and set the threshold and the limit. */
+    atomic_size_t claimed;        /* bytes of its blocks and large objects */
+    atomic_size_t large_bytes;    /* those of its large objects */
+    atomic_size_t live;           /* bytes the last collection found live */
+    atomic_size_t threshold;      /* collect when it has allocated this much, if not 0 */
+    atomic_size_t limit;          /* the most to claim, or 0 */
+    atomic_size_t in_use;         /* space.allocated when its holder last took a hole,
+                                   * less what its regions had left if it has left since */
+    _Atomic uint64_t total_allocated;     /* bytes handed out before the last collection */
+    atomic_ulong collections;
+    _Atomic int64_t gc_time;      /* microseconds spent in them */
+    int unlimited;                /* its holder is unwinding: the limit does not hold */
+    _Atomic(const value *) holder;        /* the base of its holder's register stack, or 0 */
+    unsigned depth;               /* forms of the holder that have entered it */
+    struct local_heap *next_held; /* in the holder's list of those */
+    _Atomic uint64_t shares;      /* times that its objects were shared */
+    _Atomic uint64_t shared_bytes;        /* bytes of the objects shared */
+    _Atomic(const value *) home;  /* the base of its home's register stack, or 0 */
+    struct local_heap *next_at_home;
+    value object;                 /* its HEAP object (weak), or 0 once it has ended */
+    value last;                   /* of a mailbox: the last cons of its messages, or 0 */
+    atomic_size_t messages;       /* of a mailbox: how many it has */
+    struct local_heap *next;      /* in vm.heaps */
+};
+
+struct heap {
+    struct chunk *chunks;
+    struct space global;          /* what no local heap owns */
+    struct large *old_large;      /* of its large objects, the newest that a collection has seen */
+    uint64_t total_allocated;     /* bytes handed out before the last collection */
     size_t threshold;             /* collect when allocated reaches this */
     size_t growth;                /* bytes the heap may grow by between major collections */
     /* Of them, the lines and large objects that minor collections have
@@ -376,6 +490,7 @@ struct heap {
     size_t promoted;
     size_t live;                  /* bytes marked by the last major collection */
     size_t survived;              /* and by minor collections since */
+    size_t shared;                /* bytes of local heaps' objects shared since the last collection */
     size_t warm_blocks;           /* unused blocks kept committed */
     unsigned long collections;
     unsigned long minor_collections;
@@ -483,6 +598,14 @@ struct vm {
     size_t callback_count, callback_capacity;
     void *callback_list;          /* the callbacks, which ffi.c frees */
     struct fiber *fibers;         /* live fibers, guarded by world_lock / STW */
+    /* Local heaps, and ended ones until none can use them. Any thread
+     * adds one; only a stopped world takes one off. */
+    _Atomic(struct local_heap *) heaps;
+    int local_heaps;              /* true once there has been one */
+    /* The times that the local objects of a heap became global while a
+     * stack other than the one ending it could refer to them. */
+    atomic_size_t heaps_taken;
+    _Atomic uint64_t local_allocated;     /* bytes that local heaps have handed out */
     struct dx_arena dx_arena;     /* contiguous reservation for all DX stacks */
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
@@ -494,6 +617,7 @@ struct vm {
     struct {
         void *code;
         uintptr_t call_global, call, return_one, return_values, remember, remember_cons;
+        uintptr_t store_check;
     } jit_shared;
     uint32_t *jit_table;        /* open-addressed pc -> index + 1 */
     size_t jit_table_mask;
@@ -701,6 +825,70 @@ static inline int is_data_vector(value v)
            w != MISER_WIDETAG_STRING_BUFFER;
 }
 
+static inline size_t granule(const struct block *b, const void *p)
+{
+    return ((uintptr_t)p - (uintptr_t)b) / WORD_BYTES;
+}
+
+/* The local heap that owns what v refers to, or 0. Nothing owns an object
+ * on a dynamic-extent stack. */
+static inline struct local_heap *value_heap(value v)
+{
+    const value *p;
+
+    if (!is_pointer(v) || in_image(p = object_address(v)) || in_dx_arena(p)) {
+        return 0;
+    }
+    if (!is_cons(v) && (word_load(p) & HEADER_FLAG(MISER_FLAG_LARGE))) {
+        return atomic_load_explicit(&((struct large *)(uintptr_t)p - 1)->heap,
+                                    memory_order_relaxed);
+    }
+    return atomic_load_explicit(&block_of(p)->heap, memory_order_relaxed);
+}
+
+/* Whether the object at p in b, a local heap's block, is shared. */
+static inline int block_shares(const struct block *b, const value *p)
+{
+    size_t g = granule(b, p);
+
+    return b->shared && (b->shared[g / 64] >> (g % 64) & 1);
+}
+
+/* Whether v, which a local heap owns, is not shared. A large object has
+ * no owner once it is. */
+static inline int is_unshared(value v)
+{
+    const value *p = object_address(v);
+
+    return (!is_cons(v) && (word_load(p) & HEADER_FLAG(MISER_FLAG_LARGE))) ||
+           !block_shares(block_of(p), p);
+}
+
+/* The heap that v is a local object of, if the stack at base is its home,
+ * or 0. A stack only refers to the local objects of the heaps it is home
+ * to, so that 0 means v is global or shared. */
+static inline struct local_heap *local_heap(const value *base, value v)
+{
+    struct local_heap *h = value_heap(v);
+
+    return h && atomic_load_explicit(&h->home, memory_order_relaxed) == base && is_unshared(v)
+               ? h : 0;
+}
+
+/* Whether the active stack is home to the one heap that it allocates in,
+ * and object is local to it. So is every local object that the stack can
+ * store there, and a store into object has nothing to share. */
+static inline int in_only_heap(const struct thread *th, value object)
+{
+    return th->guard == GUARD_STORES && value_heap(object) == th->heap && is_unshared(object);
+}
+
+/* The local heap of the HEAP object v, or 0 if it has ended. */
+static inline struct local_heap *heap_struct(value v)
+{
+    return (struct local_heap *)(uintptr_t)word_load(&obj(v)[MISER_HEAP_CONTEXT]);
+}
+
 /* Handles: values held by C code across an allocation. */
 static inline void handle_push(struct thread *th, value v)
 {
@@ -888,8 +1076,69 @@ static inline int room_to_box(struct thread *th)
 }
 
 void heap_reset_regions(struct thread *th);
+/* Count what th has left uncounted towards a global collection, and
+ * collect if it is time. */
+void heap_count(struct thread *th);
+
+/* heap.c */
+/* Before storing v, a pointer, in object, or, if special, as the current
+ * value of the symbol object. If v is a local object and object is not one
+ * of the same heap, nor part of the active stack, share v, unless it is a
+ * number: return 1 then, since a copy takes its place. Return 0 otherwise. */
+int heap_refuses(struct thread *th, value object, value v, int special);
+/* The same for a store that goes ahead: what to store in place of v, which
+ * is v unless it is such a number, and then a copy in the global heap.
+ * Making the copy can collect. */
+value heap_admit_pointer(struct thread *th, value object, value v, int special);
+
+/* heap_admit_pointer for any value: most stores are in a stack that has
+ * nothing to check, or of an immediate, and pay for this test alone. */
+static inline value heap_admit(struct thread *th, value object, value v, int special)
+{
+    return th->guard && is_pointer(v) ? heap_admit_pointer(th, object, v, special) : v;
+}
+/* Another stack can now refer to v, or to what the active stack binds:
+ * share what is local. */
+void heap_share(struct thread *th, value v);
+void heap_share_bindings(struct thread *th);
+/* With the world stopped, before a thread takes v from another's stack:
+ * share it, whichever heap it is local to. */
+void heap_share_stopped(value v);
+/* While the guard has GUARD_OBJECTS, before making an object from the n
+ * values at v and from extra in the heap where th allocates: share those
+ * that are local to another heap. */
+void heap_share_parts(struct thread *th, const value *v, size_t n, value extra);
+/* Allocate in the global heap until heap_leave. These do not nest. */
+void heap_enter(struct thread *th);
+void heap_leave(struct thread *th);
+/* Move the heaps of the active stack to the context from, or forget them
+ * if it is 0, for the stack has ended; and those of the context to, unless
+ * it is 0, to th. */
+void heap_switch(struct thread *th, struct context *from, struct context *to);
+void heap_context_ended(struct context *c);
+/* Make the global heap that of a stack that starts over. */
+void heap_reset(struct thread *th);
+/* In a collection of everything, having found the live objects: end the
+ * heaps whose HEAP objects died, and free those that have ended. */
+void heaps_sweep(void);
+void heaps_free(void);
+int heap_prim(struct thread *th, unsigned prim, value *args, value *result);
 
 /* gc.c */
+/* Collect the local objects of a heap whose home is the active stack or
+ * none, and that th holds. Return whether the stack refers to any of them. */
+int gc_collect_heap(struct thread *th, struct local_heap *h);
+/* Give back the empty blocks that th keeps for its local heaps. The caller
+ * holds the world lock. */
+void gc_release_stash(struct thread *th);
+/* Share v, a local object of h, and every local object of h that it refers
+ * to, weakly or not. The thread that runs h's home calls this before
+ * anything else can reach v. Return the bytes of the objects shared, and
+ * set *dx if one of them refers to an object on a dynamic-extent stack,
+ * which this does not look into. */
+size_t gc_share(struct local_heap *h, value v, int *dx);
+/* b stops being a local heap's block, or is free. */
+void block_unshare(struct block *b);
 void gc_free(void);
 /* The size in words of the headered object at p, header included. */
 size_t object_words(const value *p);
@@ -935,10 +1184,16 @@ void gc_room_statistics(struct thread *th, value detailed, uint64_t *out);
  * initial function, do not reach, and then collect as gc_collect_all
  * does when full. Return 0, or -1 if memory runs out first. */
 int gc_weaken_from_roots(struct thread *th, value initial);
+/* Whether a collection of everything has found v live. */
 int gc_is_live(value v);
+typedef int (*value_function)(void *context, value v);
+/* Call keep with what each object on the dynamic-extent stack of the
+ * active stack of th refers to. */
+void gc_trace_dx(const struct thread *th, value_function keep, void *context);
 /* Whether word i of an object of shape s is tagged and not weak. */
 int strong_word(const struct shape *s, size_t i);
 /* Collection and image saving share the handling of weak references.
+ * Both functions pass CONTEXT to the functions they are given.
  * The live predicate tells whether an object is reachable.
  * weak_trace makes live with keep the other half of each pair of the
  * weak vector p that survives with only one half live, and returns 1 if
@@ -947,8 +1202,8 @@ int strong_word(const struct shape *s, size_t i);
  * holds the unbound marker, a dead element is NIL, and both words of a
  * dead pair are tombstones. The dead-entry count grows by the number of
  * entries cleared, and the link word becomes 0. */
-int weak_trace(value *p, int (*live)(value), int (*keep)(value));
-int weak_clear(value *p, int (*live)(value));
+int weak_trace(value *p, value_function live, value_function keep, void *context);
+int weak_clear(value *p, value_function live, void *context);
 _Noreturn void vm_fatal(const char *message);
 
 #ifdef MISER_JIT
@@ -1250,6 +1505,7 @@ extern const unsigned char prim_arg_counts[];
 int prim_call(struct thread *th, unsigned prim, value *args, value *result);
 int prim_type_error(struct thread *th, value datum, unsigned class);
 int prim_heap_error(struct thread *th, uint64_t bytes);
+/* The index is NIL if the primitive cannot go on once v is stored. */
 /* Trap INDEX-OUT-OF-BOUNDS: index is not an index of object, whose
  * indices are below limit. */
 int prim_index_error(struct thread *th, value object, value index, uint64_t limit);

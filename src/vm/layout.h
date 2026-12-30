@@ -319,7 +319,8 @@
 #define MISER_WIDETAG_EXIT_POINT 32
 #define MISER_WIDETAG_FUNCTION_CELL 33
 #define MISER_WIDETAG_STACK 34
-#define MISER_WIDETAG_COUNT 34
+#define MISER_WIDETAG_HEAP 35
+#define MISER_WIDETAG_COUNT 35
 #define MISER_WIDETAG_LIST(X) \
     X(SYMBOL, "symbol") \
     X(SIMPLE_VECTOR, "simple-vector") \
@@ -354,7 +355,8 @@
     X(FOREIGN_POINTER, "foreign-pointer") \
     X(EXIT_POINT, "exit-point") \
     X(FUNCTION_CELL, "function-cell") \
-    X(STACK, "stack")
+    X(STACK, "stack") \
+    X(HEAP, "heap")
 
 /* Type codes of objects without a header. */
 #define MISER_TYPE_CODE_FIXNUM 200
@@ -556,6 +558,13 @@
 #define MISER_STACK_CONTEXT 1
 #define MISER_STACK_FIXED_WORDS 2
 
+/* heap. */
+/* raw word */
+#define MISER_HEAP_CONTEXT 1
+/* tagged word */
+#define MISER_HEAP_DATA 2
+#define MISER_HEAP_FIXED_WORDS 3
+
 /* X(NAME, fixed words, tagged word mask, weak word mask, tail kind, tail bits): bit I of a mask is word I; tail kind 0 means no tail. */
 #define MISER_OBJECT_LIST(X) \
     X(SYMBOL, 6, 0x3E, 0x0, 0, 0) \
@@ -591,7 +600,8 @@
     X(FOREIGN_POINTER, 2, 0x0, 0x0, 0, 0) \
     X(EXIT_POINT, 3, 0x6, 0x0, 0, 0) \
     X(FUNCTION_CELL, 3, 0x6, 0x0, 0, 0) \
-    X(STACK, 2, 0x0, 0x0, 0, 0)
+    X(STACK, 2, 0x0, 0x0, 0, 0) \
+    X(HEAP, 3, 0x4, 0x0, 0, 0)
 
 /* Type classes. */
 /* Every object. */
@@ -1134,7 +1144,35 @@
 #define MISER_PRIM_FIBER_CLEANUP_HOLD 185
 /* Return the index of the first byte from START to END of the string or u8-vector OBJECT that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none. */
 #define MISER_PRIM_SCAN_BYTES 186
-#define MISER_PRIM_COUNT 187
+/* Return a new HEAP object, which is global, for an empty local heap. An object in its DATA slot stays live, also if it is a local object of the heap. If MAILBOX is true, the heap is to hold the messages of another heap, for SEND-MESSAGE and RECEIVE-MESSAGE, and no stack enters it. THRESHOLD and LIMIT are as for SET-HEAP-LIMITS, or THRESHOLD is NIL for the default. */
+#define MISER_PRIM_MAKE_HEAP 187
+/* Return the local heap that the current stack allocates in, or NIL for the global heap. */
+#define MISER_PRIM_CURRENT_HEAP 188
+/* Make the current stack allocate in the local heap HEAP, or in the global heap if HEAP is NIL, and return the HEAP it allocated in before, or NIL. The stack holds HEAP from now on, so that no other stack can use it, and goes on holding the heap it allocated in before. LEAVE-HEAP with the value returned undoes this. Return a negative fixnum from *HEAP-FAILURES*, having changed nothing, if HEAP has ended, or another stack holds it or is its home. */
+#define MISER_PRIM_SWITCH_HEAP 189
+/* End the local heap HEAP and return T, or NIL if it has ended already. Its memory is free at once, except that its shared objects, and the local ones to which its home still refers, are global from now on. If the current stack allocates in HEAP and has switched to it once, it allocates in the global heap afterwards. Return a negative fixnum from *HEAP-FAILURES* if another stack holds HEAP, or if the current stack will return to it. */
+#define MISER_PRIM_RELEASE_HEAP 190
+/* Collect the local objects of the local heap HEAP alone, without stopping other threads, and return T; or return NIL if another stack is its home. If the current stack then refers to none of them and does not hold HEAP, it is no longer its home, and any other stack may take HEAP over. Return a negative fixnum from *HEAP-FAILURES* if HEAP cannot be used. */
+#define MISER_PRIM_COLLECT_HEAP 191
+/* Return the local heap that OBJECT is a local object of, if the current stack is its home. Return NIL otherwise: OBJECT is then an immediate, or global, or shared. */
+#define MISER_PRIM_OBJECT_HEAP 192
+/* Return a new simple vector describing the local heap HEAP, or NIL if it has ended: the bytes allocated in it since it was made, those that its last collection found live, those allocated since then, those claimed from the system, its collections, the microseconds they took, the times that objects of it were shared, the bytes of those objects, its threshold, and its limit. */
+#define MISER_PRIM_LOCAL_HEAP_STATISTICS 193
+/* Make the local heap HEAP collect its local objects whenever it has allocated THRESHOLD bytes and as much as its last collection found live, or never if THRESHOLD is 0; and refuse to claim more than LIMIT bytes, unless LIMIT is 0. Return T, or NIL if it has ended. */
+#define MISER_PRIM_SET_HEAP_LIMITS 194
+/* If OBJECT is a local object of a heap whose home is the current stack, share it and every local object that it refers to, so that anything may refer to them and only a global collection frees them. Return OBJECT. */
+#define MISER_PRIM_SHARE_OBJECT 195
+/* Add a copy of OBJECT to the messages of the local heap HEAP, which the heap MAILBOX holds, and return T. The copy has a copy of every object that OBJECT refers to, directly or indirectly, and that is a local object of a heap whose home is the current stack, or has dynamic extent. What is global or shared is not copied; and a function, a weak object, or another object of a type that has no copy is shared, as SHARE-OBJECT does. REFUSE is NIL or a simple vector of structure layouts: given a vector, send nothing and return NIL if a standard instance, or a structure that includes one of those, would be copied. The messages that wait can take as much memory as the limit of HEAP allows the heap itself: send nothing and return the size in bytes of the allocation that failed if they would take more, or if there is no memory. Return a negative fixnum from *HEAP-FAILURES* if HEAP or MAILBOX has ended. */
+#define MISER_PRIM_SEND_MESSAGE 196
+/* Undo a SWITCH-HEAP that returned HEAP: make the current stack allocate in HEAP again, or in the global heap if HEAP is NIL, and stop holding the heap it allocated in, unless an earlier SWITCH-HEAP has yet to be undone. Return NIL, or a negative fixnum from *HEAP-FAILURES* if HEAP cannot be used, and then the stack allocates in the global heap. */
+#define MISER_PRIM_LEAVE_HEAP 197
+/* Take the oldest message from the heap MAILBOX and return a copy of it in the heap that the current stack allocates in, or return the unbound marker if MAILBOX has no message or has ended. */
+#define MISER_PRIM_RECEIVE_MESSAGE 198
+/* Return how many messages the heap MAILBOX holds. */
+#define MISER_PRIM_MESSAGE_COUNT 199
+/* Return how many times the local objects of a heap have become global while a stack other than the one ending the heap could refer to them. A copy that was being made of such objects then refers to those it had not reached. */
+#define MISER_PRIM_HEAPS_TAKEN 200
+#define MISER_PRIM_COUNT 201
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1324,7 +1362,21 @@
     X(STACK_STATE, "stack-state", 1) \
     X(MIGRATE_STACK, "migrate-stack", 2) \
     X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1) \
-    X(SCAN_BYTES, "scan-bytes", 5)
+    X(SCAN_BYTES, "scan-bytes", 5) \
+    X(MAKE_HEAP, "make-heap", 3) \
+    X(CURRENT_HEAP, "current-heap", 0) \
+    X(SWITCH_HEAP, "switch-heap", 1) \
+    X(RELEASE_HEAP, "release-heap", 1) \
+    X(COLLECT_HEAP, "collect-heap", 1) \
+    X(OBJECT_HEAP, "object-heap", 1) \
+    X(LOCAL_HEAP_STATISTICS, "local-heap-statistics", 1) \
+    X(SET_HEAP_LIMITS, "set-heap-limits", 3) \
+    X(SHARE_OBJECT, "share-object", 1) \
+    X(SEND_MESSAGE, "send-message", 4) \
+    X(LEAVE_HEAP, "leave-heap", 1) \
+    X(RECEIVE_MESSAGE, "receive-message", 1) \
+    X(MESSAGE_COUNT, "message-count", 1) \
+    X(HEAPS_TAKEN, "heaps-taken", 0)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */
@@ -1337,6 +1389,12 @@
 #define MISER_SWITCH_OTHER_THREAD (-4)
 /* The stack is already running. */
 #define MISER_SWITCH_BUSY (-5)
+
+/* What a primitive returns when it cannot use a local heap. */
+/* The heap has ended. */
+#define MISER_HEAP_DEAD (-1)
+/* Another stack holds the heap or is its home, or the current stack will return to it. */
+#define MISER_HEAP_IN_USE (-2)
 
 /* Image roots. */
 /* The symbol NIL. */

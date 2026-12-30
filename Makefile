@@ -234,8 +234,8 @@ build/modules/miser-gray.tape: build/miser-vm build/miser.mir src/ext/miser-gray
 build/modules/miser-thread.tape: build/miser-vm build/miser.mir src/ext/miser-thread.lisp src/threads/threads.lisp tools/build-module.lisp
 	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-thread.lisp src/threads/threads.lisp
 
-build/modules/miser-fiber.tape: build/miser-vm build/miser.mir build/modules/miser-thread.tape src/ext/miser-fiber.lisp src/threads/fibers.lisp tools/build-module.lisp
-	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-fiber.lisp src/threads/fibers.lisp
+build/modules/miser-fiber.tape: build/miser-vm build/miser.mir build/modules/miser-thread.tape src/ext/miser-fiber.lisp src/threads/heaps.lisp src/threads/fibers.lisp tools/build-module.lisp
+	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-fiber.lisp src/threads/heaps.lisp src/threads/fibers.lisp
 
 build/modules/miser-concurrency.tape: build/miser-vm build/miser.mir build/modules/miser-thread.tape $(CONCURRENCY_SRC) tools/build-module.lisp
 	./build/miser-vm build/miser.mir tools/build-module.lisp $@ $(CONCURRENCY_SRC)

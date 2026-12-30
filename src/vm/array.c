@@ -261,7 +261,13 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
                 return MISER_TRAP_CONTROL_STACK_EXHAUSTED;
             }
             handle_push(th, s);
+            /* A string that is not local to the heap must not refer to
+             * a buffer that is. */
+            if (local_heap(th->regs.base, s) != th->heap) {
+                heap_enter(th);
+            }
             b = alloc_object(th, MISER_WIDETAG_STRING_BUFFER, capacity);
+            heap_leave(th);
             handle_pop(th, 1);
             if (!b) {
                 return prim_heap_error(th, layout_bytes(MISER_WIDETAG_STRING_BUFFER, capacity));
@@ -474,7 +480,7 @@ static int data_set(struct thread *th, value v, size_t i, value x)
 
     switch (w) {
     case MISER_WIDETAG_SIMPLE_VECTOR:
-        store(p, 1 + i, x);
+        store(p, 1 + i, heap_admit(th, v, x, 0));
         return PRIM_OK;
     case MISER_WIDETAG_STRING:
         if (!is_character(x)) {
@@ -598,12 +604,16 @@ int jit_vector_set(value v, value index, value x, struct thread *th)
 {
     value data;
     size_t i;
+    int guarded = th->guard && is_pointer(x);
 
-    if (store_element(v, index, x, 0)) {
+    if (!guarded && store_element(v, index, x, 0)) {
         return 1;
     }
+    /* Sharing x allocates nothing. A copy of a number does, and that is
+     * for the interpreter. */
     return find_element(th, v, index, &data, &i) == PRIM_OK && data != vm.nil &&
-           !is_type(data, MISER_WIDETAG_STRING) && data_set(th, data, i, x) == PRIM_OK;
+           !is_type(data, MISER_WIDETAG_STRING) && !(guarded && heap_refuses(th, data, x, 0)) &&
+           data_set(th, data, i, x) == PRIM_OK;
 }
 #endif
 
@@ -641,6 +651,14 @@ int fill_vector(struct thread *th, value *args, value *result)
     if (status == PRIM_OK && start < end && is_type(v, MISER_WIDETAG_BIT_VECTOR) &&
         (x == make_fixnum(0) || x == make_fixnum(1))) {
         fill_bits(v, start, end, x != make_fixnum(0));
+        return PRIM_OK;
+    }
+    if (status == PRIM_OK && start < end && is_type(v, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        /* One check admits the item for every element. */
+        x = heap_admit(th, v, x, 0);
+        for (i = start; i < end; i++) {
+            store(obj(v), 1 + i, x);
+        }
         return PRIM_OK;
     }
     for (i = start; status == PRIM_OK && i < end; i++) {
@@ -769,6 +787,18 @@ int replace_vector(struct thread *th, value *args, value *result)
         }
         free(copy);
         return status;
+    }
+    if (is_type(target, MISER_WIDETAG_SIMPLE_VECTOR) && is_type(source, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        /* One check tells whether any element can need one. */
+        int plain = !th->guard || in_only_heap(th, target);
+
+        for (i = 0; i < count; i++) {
+            size_t j = target == source && target_start > start ? count - 1 - i : i;
+
+            x = word_load(&obj(source)[1 + start + j]);
+            store(obj(target), 1 + target_start + j, plain ? x : heap_admit(th, target, x, 0));
+        }
+        return PRIM_OK;
     }
     for (i = 0; status == PRIM_OK && i < count; i++) {
         size_t j = target == source && target_start > start ? count - 1 - i : i;
